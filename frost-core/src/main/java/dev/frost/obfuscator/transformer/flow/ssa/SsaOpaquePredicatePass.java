@@ -17,7 +17,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.SplittableRandom;
 
-/** Phase 3.1: opaque guards whose invariant is derived from dominating application SSA values. */
+/** Phase 3.1: equivalent-path guards selected by dominating application SSA values. */
 public final class SsaOpaquePredicatePass implements MethodPass {
     private final boolean guardBranches;
     private final boolean guardOtherTerminators;
@@ -48,16 +48,19 @@ public final class SsaOpaquePredicatePass implements MethodPass {
         if (maximum == 0) return PassResult.unchanged();
         SplittableRandom random = context.randomFor(id());
         var constants = context.analyses().get(method, StandardAnalyses.SCCP);
+        var dominators = context.analyses().get(method, StandardAnalyses.DOMINATORS);
         List<String> configuredFamilies = parsedFamilies();
         List<Plan> plans = new ArrayList<>();
         for (BasicBlock block : List.copyOf(method.blocks())) {
             if (plans.size() >= maximum) break;
             IrInstruction terminator = block.terminator().orElse(null);
-            if (terminator == null || block.incomingEdges().stream().anyMatch(edge -> edge.kind().isExceptional())) continue;
+            if (terminator == null
+                    || block.incomingEdges().stream().anyMatch(edge -> edge.kind().isExceptional())
+                    || !block.exceptionalSuccessors().isEmpty()) continue;
             boolean branch = terminator.operation().code().equals(CoreOps.BRANCH);
             if ((branch ? !guardBranches : !guardOtherTerminators)
                     || random.nextInt(100) >= probability) continue;
-            List<Value> available = SsaFlowSupport.availableIntValues(method, block, terminator,
+            List<Value> available = SsaFlowSupport.availableIntValues(method, block, terminator, dominators,
                     value -> constants.fact(value) instanceof ConstantFact.Overdefined);
             if (available.isEmpty() || block.normalSuccessors().stream().anyMatch(edge -> !edge.values().isEmpty())) continue;
             Value source = available.get(random.nextInt(available.size()));
@@ -69,13 +72,19 @@ public final class SsaOpaquePredicatePass implements MethodPass {
         long inserted = 0;
         boolean camouflage = random.nextInt(100) < camouflageRate;
         for (Plan plan : plans) {
+            Value runtimeSelector = null;
             if (camouflage && inserted == 0) {
-                SsaFlowSupport.emitRuntimeCamouflage(method, plan.block(), plan.terminator(), sources);
+                runtimeSelector = SsaFlowSupport.emitRuntimeCamouflage(
+                        method, plan.block(), plan.terminator(), sources);
             }
-            Value predicate = SsaFlowSupport.insertEvenProductPredicate(method, plan.block(), plan.terminator(),
+            Value selector = SsaFlowSupport.insertLiveSelector(method, plan.block(), plan.terminator(),
                     plan.source(), key ^ (int) inserted * 0x9e3779b9, plan.family());
-            SsaFlowSupport.guardTerminator(method, plan.block(), predicate,
-                    "opaque$" + plan.block().name(), true);
+            if (runtimeSelector != null) {
+                selector = SsaFlowSupport.mixLiveSelector(method, plan.block(), plan.terminator(),
+                        selector, runtimeSelector);
+            }
+            SsaFlowSupport.guardAliasedTerminator(method, plan.block(), selector,
+                    "opaque$" + plan.block().name());
             inserted++;
         }
         return new PassResult(true, PreservedAnalyses.none(), List.of(), Map.of("predicates", inserted));

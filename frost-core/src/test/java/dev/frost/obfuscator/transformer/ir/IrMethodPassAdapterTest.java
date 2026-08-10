@@ -3,11 +3,13 @@ package dev.frost.obfuscator.transformer.ir;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.frost.ir.model.CoreOps;
 import dev.frost.ir.model.Operation;
 import dev.frost.ir.pass.MethodPass;
 import dev.frost.ir.pass.PassResult;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.Opcodes;
@@ -99,6 +101,39 @@ class IrMethodPassAdapterTest {
         assertEquals(IrMethodPassAdapter.Status.UNSUPPORTED, result.status());
         assertFalse(ran.get());
         assertEquals(602, source.instructions.size());
+    }
+
+    @Test
+    void pipelineRunsMultiplePassesThroughOneTransactionalRoundTrip() {
+        MethodNode source = constantMethod();
+        MethodPass first = insertNop("test.pipeline.first");
+        MethodPass second = insertNop("test.pipeline.second");
+
+        var result = new IrMethodPassAdapter().runPipeline(
+                "fixture/AdapterPipeline", source, List.of(first, second), 11L);
+
+        assertEquals(IrMethodPassAdapter.Status.CHANGED, result.status());
+        assertEquals(2, source.instructions.size(), "The source method remains transactional");
+        assertTrue(result.output().orElseThrow().instructions.size() >= 4);
+        assertTrue(result.metric("irImportNanos") >= 0);
+        assertTrue(result.metric("irPassNanos") >= 0);
+        assertTrue(result.metric("irLoweringNanos") >= 0);
+    }
+
+    private MethodPass insertNop(String id) {
+        return new MethodPass() {
+            @Override public String id() { return id; }
+
+            @Override
+            public PassResult run(dev.frost.ir.model.IrMethod method,
+                                  dev.frost.ir.pass.PassContext context) {
+                var block = method.entryBlock().orElseThrow();
+                var terminator = block.terminator().orElseThrow();
+                block.insert(block.instructions().indexOf(terminator),
+                        method.createInstruction(CoreOps.NOP, List.of(), List.of()));
+                return PassResult.modified();
+            }
+        };
     }
 
     private MethodNode constantMethod() {

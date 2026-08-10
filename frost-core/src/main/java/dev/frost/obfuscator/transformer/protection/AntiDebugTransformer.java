@@ -6,11 +6,19 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.*;
 
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 
 public class AntiDebugTransformer extends Transformer {
 
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Set<String> ENTRYPOINT_NAMES = Set.of(
+            "main", "premain", "agentmain", "onload", "onenable",
+            "oninitialize", "oninitializeclient", "oninitializeserver"
+    );
 
     @Override
     public String getName() {
@@ -31,11 +39,36 @@ public class AntiDebugTransformer extends Transformer {
         boolean checkTiming = getBooleanOption(context, "check-timing", true);
         boolean checkProcesses = getBooleanOption(context, "check-processes", false);
         boolean sharedHelper = getBooleanOption(context, "shared-helper", true);
+        String coverage = context.config().getOption("coverage", "entrypoints")
+                .trim().toLowerCase(Locale.ROOT);
+        String failureAction = normalizeFailureAction(
+                context.config().getOption("failure-action", "warn"));
+        int maximumGuardsPerClass = Math.max(1, getIntOption(context,
+                "max-guards-per-class", coverage.equals("all") || coverage.equals("all-methods")
+                        ? Integer.MAX_VALUE : 2));
         int timingIterations = getIntOption(context, "timing-iterations", 1_000_000);
         long timingThresholdNanos = Math.max(1L, getIntOption(context, "timing-threshold-ms", 80)) * 1_000_000L;
         LongAdder injected = new LongAdder();
         LongAdder guardedMethods = new LongAdder();
         String helperClass = sharedHelper ? resolveHelperClass(context) : null;
+        List<GuardTarget> targets = new ArrayList<>();
+
+        for (ClassNode classNode : new ArrayList<>(context.pool().getClasses())) {
+            if (!shouldProcess(classNode.name, context.config(), context.pool().getGlobalExclusions(),
+                    context.pool().getGlobalInclusions())) {
+                continue;
+            }
+            if (!sharedHelper && hasMethod(classNode, methodName)) continue;
+            List<MethodNode> methods = guardTargets(classNode, methodName, coverage, maximumGuardsPerClass);
+            if (!methods.isEmpty()) targets.add(new GuardTarget(classNode, methods));
+        }
+
+        if (targets.isEmpty()) {
+            context.stats().add("antiDebugHooks", 0);
+            context.stats().add("antiDebugGuardedMethods", 0);
+            log("No eligible anti-debug entrypoints were found");
+            return;
+        }
 
         if (sharedHelper && !context.pool().contains(helperClass)) {
             ClassNode helper = new ClassNode();
@@ -43,8 +76,11 @@ public class AntiDebugTransformer extends Transformer {
             helper.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER | Opcodes.ACC_SYNTHETIC;
             helper.name = helperClass;
             helper.superName = "java/lang/Object";
-            MethodNode guard = buildGuard(methodName, checkArguments, checkDebugClasses, checkStack,
-                    checkTiming, checkProcesses, timingIterations, timingThresholdNanos);
+            String stateField = uniqueStateField(helper);
+            helper.fields.add(stateField(stateField));
+            MethodNode guard = buildGuard(helper.name, stateField, methodName, checkArguments,
+                    checkDebugClasses, checkStack, checkTiming, checkProcesses, timingIterations,
+                    timingThresholdNanos, failureAction);
             guard.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC;
             helper.methods.add(guard);
             context.pool().addClass(helperClass, helper);
@@ -52,47 +88,61 @@ public class AntiDebugTransformer extends Transformer {
             injected.increment();
         }
 
-        context.pool().forEachClass(classNode -> {
-            if (classNode.name.equals(helperClass)) {
-                return;
-            }
-            if (!shouldProcess(classNode.name, context.config(), context.pool().getGlobalExclusions(), context.pool().getGlobalInclusions())) {
-                return;
-            }
-
-            if (!sharedHelper && hasMethod(classNode, methodName)) {
-                return;
-            }
-
+        for (GuardTarget target : targets) {
+            ClassNode classNode = target.owner();
             if (!sharedHelper) {
-                classNode.methods.add(buildGuard(methodName, checkArguments, checkDebugClasses, checkStack,
-                        checkTiming, checkProcesses, timingIterations, timingThresholdNanos));
+                String stateField = uniqueStateField(classNode);
+                classNode.fields.add(stateField(stateField));
+                classNode.methods.add(buildGuard(classNode.name, stateField, methodName, checkArguments,
+                        checkDebugClasses, checkStack, checkTiming, checkProcesses, timingIterations,
+                        timingThresholdNanos, failureAction));
             }
-            int classGuards = injectGuards(classNode, sharedHelper ? helperClass : classNode.name, methodName);
-            if (classGuards == 0) {
-                return;
-            }
+            int classGuards = injectGuards(target.methods(), sharedHelper ? helperClass : classNode.name,
+                    methodName);
             context.pool().markDirty(classNode.name);
             if (!sharedHelper) {
                 injected.increment();
             }
             guardedMethods.add(classGuards);
-        });
+        }
 
         context.stats().add("antiDebugHooks", injected.sum());
         context.stats().add("antiDebugGuardedMethods", guardedMethods.sum());
         log("Injected {} anti-debug hooks across {} methods", injected.sum(), guardedMethods.sum());
     }
 
-    private int injectGuards(ClassNode classNode, String guardOwner, String guardName) {
+    private int injectGuards(List<MethodNode> methods, String guardOwner, String guardName) {
         int injected = 0;
-        for (MethodNode method : classNode.methods) {
-            if (shouldGuard(method, guardName)) {
-                method.instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC, guardOwner, guardName, "()V", false));
-                injected++;
-            }
+        for (MethodNode method : methods) {
+            method.instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC,
+                    guardOwner, guardName, "()V", false));
+            injected++;
         }
         return injected;
+    }
+
+    private List<MethodNode> guardTargets(ClassNode classNode, String guardName,
+                                          String coverage, int maximum) {
+        boolean allMethods = coverage.equals("all") || coverage.equals("all-methods");
+        List<MethodNode> targets = new ArrayList<>();
+        for (MethodNode method : classNode.methods) {
+            if (!shouldGuard(method, guardName)) continue;
+            if (!allMethods && !isEntrypoint(method)) continue;
+            targets.add(method);
+            if (targets.size() >= maximum) break;
+        }
+        return List.copyOf(targets);
+    }
+
+    private boolean isEntrypoint(MethodNode method) {
+        if ((method.access & Opcodes.ACC_PUBLIC) == 0) return false;
+        String normalized = method.name.toLowerCase(Locale.ROOT);
+        if (!ENTRYPOINT_NAMES.contains(normalized)) return false;
+        if (normalized.equals("main")) {
+            return (method.access & Opcodes.ACC_STATIC) != 0
+                    && "([Ljava/lang/String;)V".equals(method.desc);
+        }
+        return true;
     }
 
     private boolean shouldGuard(MethodNode method, String guardName) {
@@ -110,14 +160,17 @@ public class AntiDebugTransformer extends Transformer {
         return classNode.methods.stream().anyMatch(method -> name.equals(method.name) && "()V".equals(method.desc));
     }
 
-    private MethodNode buildGuard(String name,
+    private MethodNode buildGuard(String owner,
+                                  String stateField,
+                                  String name,
                                   boolean checkArguments,
                                   boolean checkDebugClasses,
                                   boolean checkStack,
                                   boolean checkTiming,
                                   boolean checkProcesses,
                                   int timingIterations,
-                                  long timingThresholdNanos) {
+                                  long timingThresholdNanos,
+                                  String failureAction) {
         MethodNode method = new MethodNode(
                 Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
                 name,
@@ -125,8 +178,24 @@ public class AntiDebugTransformer extends Transformer {
                 null,
                 null
         );
+        LabelNode runChecks = new LabelNode();
         LabelNode fail = new LabelNode();
         InsnList insns = method.instructions;
+
+        // Expensive debugger/timing/process probes run at most once per generated helper. Every
+        // later guarded call pays only a volatile read and branch. State 1 also prevents recursive
+        // re-entry while the initial probe is running; 2 means safe and 3 means detected.
+        insns.add(new FieldInsnNode(Opcodes.GETSTATIC, owner, stateField, "I"));
+        insns.add(new JumpInsnNode(Opcodes.IFEQ, runChecks));
+        if (failureAction.equals("throw")) {
+            insns.add(new FieldInsnNode(Opcodes.GETSTATIC, owner, stateField, "I"));
+            insns.add(new InsnNode(Opcodes.ICONST_3));
+            insns.add(new JumpInsnNode(Opcodes.IF_ICMPEQ, fail));
+        }
+        insns.add(new InsnNode(Opcodes.RETURN));
+        insns.add(runChecks);
+        insns.add(new InsnNode(Opcodes.ICONST_1));
+        insns.add(new FieldInsnNode(Opcodes.PUTSTATIC, owner, stateField, "I"));
 
         if (checkArguments) {
             insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/management/ManagementFactory", "getRuntimeMXBean", "()Ljava/lang/management/RuntimeMXBean;", false));
@@ -158,16 +227,53 @@ public class AntiDebugTransformer extends Transformer {
             addProcessCheck(method, insns, fail);
         }
 
+        insns.add(new InsnNode(Opcodes.ICONST_2));
+        insns.add(new FieldInsnNode(Opcodes.PUTSTATIC, owner, stateField, "I"));
         insns.add(new InsnNode(Opcodes.RETURN));
         insns.add(fail);
-        insns.add(new TypeInsnNode(Opcodes.NEW, "java/lang/IllegalStateException"));
-        insns.add(new InsnNode(Opcodes.DUP));
-        insns.add(new LdcInsnNode("Debugging is disabled"));
-        insns.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, "java/lang/IllegalStateException", "<init>", "(Ljava/lang/String;)V", false));
-        insns.add(new InsnNode(Opcodes.ATHROW));
+        insns.add(new InsnNode(Opcodes.ICONST_3));
+        insns.add(new FieldInsnNode(Opcodes.PUTSTATIC, owner, stateField, "I"));
+        if (failureAction.equals("throw")) {
+            insns.add(new TypeInsnNode(Opcodes.NEW, "java/lang/IllegalStateException"));
+            insns.add(new InsnNode(Opcodes.DUP));
+            insns.add(new LdcInsnNode("Debugging is disabled"));
+            insns.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, "java/lang/IllegalStateException",
+                    "<init>", "(Ljava/lang/String;)V", false));
+            insns.add(new InsnNode(Opcodes.ATHROW));
+        } else {
+            insns.add(new FieldInsnNode(Opcodes.GETSTATIC, "java/lang/System", "err", "Ljava/io/PrintStream;"));
+            insns.add(new LdcInsnNode("Frostfuscator anti-debug warning: debugger indicators detected"));
+            insns.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/io/PrintStream", "println",
+                    "(Ljava/lang/String;)V", false));
+            insns.add(new InsnNode(Opcodes.RETURN));
+        }
         method.maxStack = 6;
         method.maxLocals = 8;
         return method;
+    }
+
+    private FieldNode stateField(String name) {
+        return new FieldNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_VOLATILE
+                | Opcodes.ACC_SYNTHETIC, name, "I", null, null);
+    }
+
+    private String uniqueStateField(ClassNode owner) {
+        String name;
+        do {
+            name = "__frost$antiDebug$" + randomIdentifier(8);
+        } while (hasField(owner, name));
+        return name;
+    }
+
+    private boolean hasField(ClassNode owner, String name) {
+        for (FieldNode field : owner.fields) {
+            if (field.name.equals(name)) return true;
+        }
+        return false;
+    }
+
+    private String normalizeFailureAction(String configured) {
+        return configured != null && configured.trim().equalsIgnoreCase("throw") ? "throw" : "warn";
     }
 
     private String resolveHelperClass(Context context) {
@@ -288,5 +394,11 @@ public class AntiDebugTransformer extends Transformer {
             builder.append(body.charAt(RANDOM.nextInt(body.length())));
         }
         return builder.toString();
+    }
+
+    private record GuardTarget(ClassNode owner, List<MethodNode> methods) {
+        private GuardTarget {
+            methods = List.copyOf(methods);
+        }
     }
 }

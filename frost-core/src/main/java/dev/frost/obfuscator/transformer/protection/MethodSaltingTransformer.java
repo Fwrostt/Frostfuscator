@@ -31,6 +31,7 @@ public class MethodSaltingTransformer extends Transformer {
         int maxSaltsPerMethod = config.getOptionInt("max-salts", 4);
         int probability = config.getOptionInt("probability", 75);
         long seed = config.getOptionLong("seed", 777L);
+        IrMethodPassAdapter adapter = new IrMethodPassAdapter();
 
         pool.forEachClass(classNode -> {
             if (!shouldProcess(classNode.name, config, pool.getGlobalExclusions(), pool.getGlobalInclusions())) {
@@ -46,7 +47,7 @@ public class MethodSaltingTransformer extends Transformer {
                 Random random = new Random(seed ^ classNode.name.hashCode() ^ method.name.hashCode());
                 if (random.nextInt(100) >= probability) continue;
 
-                var result = new IrMethodPassAdapter().run(classNode.name, method,
+                var result = adapter.run(classNode.name, method,
                         new MethodSaltingPass(maxSaltsPerMethod), random.nextLong());
                 int saltsAdded = result.changed() ? Math.toIntExact(result.metric("salts")) : 0;
                 if (saltsAdded > 0) {

@@ -7,12 +7,13 @@ import dev.frost.obfuscator.transformer.Transformer;
 import dev.frost.obfuscator.transformer.TransformerConfig;
 import dev.frost.obfuscator.transformer.flow.ssa.SsaFlowExceptionPass;
 import dev.frost.obfuscator.transformer.flow.ssa.SsaFlowFlatteningPass;
-import dev.frost.obfuscator.transformer.flow.ssa.SsaFlowObfuscationPass;
+import dev.frost.obfuscator.transformer.flow.ssa.SsaControlFlowShufflingPass;
 import dev.frost.obfuscator.transformer.flow.ssa.SsaFlowSwitchPass;
 import dev.frost.obfuscator.transformer.flow.ssa.SsaOpaquePredicatePass;
 import dev.frost.obfuscator.transformer.ir.IrMethodPassAdapter;
 import dev.frost.obfuscator.util.AccessHelper;
 import dev.frost.obfuscator.util.ASMHelper;
+import dev.frost.ir.pass.MethodPass;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -34,7 +35,8 @@ import java.util.concurrent.atomic.LongAdder;
  * Modes:
  *   lite   - opaque predicates on unconditional jumps.
  *   medium - + number obfuscation patterns.
- *   heavy  - + scattered predicates + conditional-to-switch + optional flattening.
+ *   heavy  - defaults to scattered predicates, conditional-to-switch, and optional flattening.
+ * Compact profiles may explicitly enable capped scattered/switch rewrites in lite mode.
  *
  * Opaque predicates mix volatile class state, live thread state, monotonic
  * time, and environment properties into algebraic invariants. The state is
@@ -47,6 +49,8 @@ public class FlowObfuscationTransformer extends Transformer {
     private static final ThreadLocal<Random> ACTIVE_RANDOM = new ThreadLocal<>();
     private static final ThreadLocal<Set<Integer>> ACTIVE_CLASS_KEYS = new ThreadLocal<>();
     private static final ThreadLocal<FlowMetrics> ACTIVE_METRICS = new ThreadLocal<>();
+    private static final ThreadLocal<Map<MethodNode, Integer>> ACTIVE_THREADED_SEEDS = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> ACTIVE_SEED_PREFERENCE = new ThreadLocal<>();
 
     @Override
     public String getName() {
@@ -60,34 +64,54 @@ public class FlowObfuscationTransformer extends Transformer {
 
     @Override
     public void transform(Context context) {
-        FlowMetrics metrics = apply(context.pool(), context.config());
+        FlowMetrics metrics = apply(context.pool(), context.mappings(), context.config());
         context.stats().add("opaquePredicates", metrics.predicates.sum());
         context.stats().add("flattenedMethods", metrics.flattenedMethods.sum());
         context.stats().add("partiallyFlattenedMethods", metrics.partiallyFlattenedMethods.sum());
         context.stats().add("fakeDispatcherStates", metrics.fakeStates.sum());
+        context.stats().add("flowIrImportNanos", metrics.irImportNanos.sum());
+        context.stats().add("flowIrPassNanos", metrics.irPassNanos.sum());
+        context.stats().add("flowIrLoweringNanos", metrics.irLoweringNanos.sum());
+        context.stats().add("hybridIrNormalizedMethods", metrics.hybridIrNormalizedMethods.sum());
+        context.stats().add("compactFlattenedMethods", metrics.compactFlattenedMethods.sum());
+        context.stats().add("liveDispatcherAliases", metrics.liveDispatcherAliases.sum());
+        context.stats().add("interproceduralSeedMethods", metrics.threadedSeedMethods.sum());
+        context.stats().add("interproceduralSeedCallsites", metrics.threadedSeedCallsites.sum());
     }
 
     @Override
     public void transform(ClassPool pool, MappingCollector mappings, TransformerConfig config) {
-        apply(pool, config);
+        apply(pool, mappings, config);
     }
 
-    private FlowMetrics apply(ClassPool pool, TransformerConfig config) {
+    private FlowMetrics apply(ClassPool pool, MappingCollector mappings, TransformerConfig config) {
         long configuredSeed = getLongOption(config, "seed", 0L);
         FlowMetrics metrics = new FlowMetrics();
         long runSeed = configuredSeed == 0L ? SECURE_RANDOM.nextLong() : configuredSeed;
-        transformConfigured(pool, config, runSeed, metrics);
+        transformConfigured(pool, mappings, config, runSeed, metrics);
         return metrics;
     }
 
-    private void transformConfigured(ClassPool pool, TransformerConfig config, long runSeed, FlowMetrics metrics) {
+    private void transformConfigured(ClassPool pool, MappingCollector mappings, TransformerConfig config,
+                                     long runSeed, FlowMetrics metrics) {
         String mode = config.getOption("mode", "medium").toLowerCase();
+        FlowBackend backend = flowBackend(config);
         boolean lite = mode.equals("lite");
         boolean medium = mode.equals("medium") || mode.equals("heavy");
         boolean heavy = mode.equals("heavy");
         boolean flatten = getBooleanOption(config, "flatten", heavy);
+        boolean compactFlattening = getBooleanOption(config, "compact-flattening", false);
+        int maximumFlattenedMethodsPerClass = Math.max(0,
+                getIntOption(config, "max-flattened-methods-per-class", compactFlattening ? 1 : 0));
+        boolean hybridIrStackNormalization = getBooleanOption(
+                config, "hybrid-ir-stack-normalization", true);
         boolean exceptionGuards = getBooleanOption(config, "exception-guards", heavy);
         boolean stackNoise = getBooleanOption(config, "stack-noise", heavy);
+        boolean scatteredPredicates = getBooleanOption(config, "scattered-predicates", heavy);
+        int conditionalSwitchRate = clamp(
+                getIntOption(config, "conditional-switch-rate", heavy ? 50 : 0), 0, 100);
+        int maximumConditionalSwitches = Math.max(0,
+                getIntOption(config, "max-conditional-switches-per-method", heavy ? 32 : 0));
         int minMethodInstructions = Math.max(0, getIntOption(config, "min-method-instructions", heavy ? 12 : 6));
         int maxMethodInstructions = getIntOption(config, "max-method-instructions", 5000);
         int predicateRate = clamp(getIntOption(config, "predicate-rate", heavy ? 8 : 4), 0, 100);
@@ -100,6 +124,7 @@ public class FlowObfuscationTransformer extends Transformer {
                 maxMethodInstructions,
                 65_000
         );
+        int ssaDispatcherGroups = clamp(getIntOption(config, "ssa-dispatcher-groups", 2), 1, 4);
         PredicatePolicy predicatePolicy = predicatePolicy(config);
         FlattenPolicy flattenPolicy = flattenPolicy(
                 config,
@@ -111,9 +136,43 @@ public class FlowObfuscationTransformer extends Transformer {
         boolean includeSynthetic = getBooleanOption(config, "include-synthetic", false);
         IrMethodPassAdapter irAdapter = new IrMethodPassAdapter();
 
+        Map<MethodNode, Integer> threadedSeedLocals = new IdentityHashMap<>();
+        int threadedSeedPreference = clamp(
+                getIntOption(config, "seed-source-preference", lite ? 65 : 80), 0, 100);
+        if (getBooleanOption(config, "interprocedural-seed-threading", true)) {
+            Set<String> allowedOwners = new LinkedHashSet<>();
+            for (ClassNode owner : pool.getClasses()) {
+                if (!AccessHelper.isInterface(owner.access)
+                        && shouldProcess(owner.name, config, pool.getGlobalExclusions(), pool.getGlobalInclusions())) {
+                    allowedOwners.add(owner.name);
+                }
+            }
+            int seedRate = clamp(getIntOption(config, "seed-threading-rate", lite ? 15 : heavy ? 50 : 30), 0, 100);
+            int maximumSeededMethods = Math.max(0,
+                    getIntOption(config, "max-seeded-methods-per-class", lite ? 4 : heavy ? 24 : 12));
+            int minimumSeededMethods = clamp(
+                    getIntOption(config, "min-seeded-methods-per-class", heavy ? 2 : 1),
+                    0, maximumSeededMethods);
+            var seedResult = new InterproceduralPredicateSeedThreader().apply(pool, mappings, allowedOwners,
+                    new InterproceduralPredicateSeedThreader.Policy(seedRate, minimumSeededMethods,
+                            maximumSeededMethods,
+                            minMethodInstructions, maxMethodInstructions), runSeed);
+            if (seedResult.changed()) {
+                threadedSeedLocals.putAll(seedResult.seedLocals());
+                metrics.threadedSeedMethods.add(seedResult.methods());
+                metrics.threadedSeedCallsites.add(seedResult.callsites());
+                detail("Threaded live predicate seeds through {} private methods and {} direct callsites",
+                        seedResult.methods(), seedResult.callsites());
+            } else if (!seedResult.message().isBlank()) {
+                detail("Skipped interprocedural predicate seed plan: {}", seedResult.message());
+            }
+        }
+
         pool.forEachClass(classNode -> {
             ACTIVE_RANDOM.set(new Random(runSeed ^ classNode.name.hashCode()));
             ACTIVE_CLASS_KEYS.set(new HashSet<>());
+            ACTIVE_THREADED_SEEDS.set(threadedSeedLocals);
+            ACTIVE_SEED_PREFERENCE.set(threadedSeedPreference);
             try {
             if (!shouldProcess(classNode.name, config, pool.getGlobalExclusions(), pool.getGlobalInclusions())) {
                 return;
@@ -122,45 +181,187 @@ public class FlowObfuscationTransformer extends Transformer {
                 return;
             }
 
-            PredicateClassContext predicateContext = predicateContext(classNode.name);
-            boolean changed = false;
-            for (MethodNode method : new ArrayList<>(classNode.methods)) {
-                if (method.instructions == null || method.instructions.size() == 0) continue;
-                if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) continue;
-                if (!includeSynthetic && (method.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
-                if (method.instructions.size() < minMethodInstructions) continue;
-                if (method.instructions.size() > maxMethodInstructions) continue;
+            List<MethodNode> eligibleMethods = classNode.methods.stream()
+                    .filter(method -> method.instructions != null && method.instructions.size() > 0)
+                    .filter(method -> (method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0)
+                    .filter(method -> includeSynthetic || (method.access & Opcodes.ACC_SYNTHETIC) == 0)
+                    .filter(method -> method.instructions.size() >= minMethodInstructions)
+                    .filter(method -> method.instructions.size() <= maxMethodInstructions)
+                    .toList();
+            if (eligibleMethods.isEmpty()) return;
 
+            // Compact profiles spend their single dispatcher budget on the most useful method.
+            // Non-loop control flow wins over hot loops so low profiles do not turn a tight game
+            // loop into a dispatcher iteration when a branch/switch method is available instead.
+            List<MethodNode> processingMethods = eligibleMethods;
+            if (compactFlattening && maximumFlattenedMethodsPerClass > 0) {
+                processingMethods = new ArrayList<>(eligibleMethods);
+                processingMethods.sort(Comparator.comparingInt(this::compactFlattenScore).reversed());
+            }
+
+            PredicateClassContext predicateContext = backend == FlowBackend.SSA
+                    ? predicateContext(classNode.name)
+                    : ensurePredicateContext(classNode, predicatePolicy);
+            boolean changed = false;
+            int flattenedMethodsInClass = 0;
+            for (MethodNode method : processingMethods) {
                 int methodIndex = classNode.methods.indexOf(method);
                 MethodNode originalMethod = copyMethod(method);
                 try {
+                    if (backend != FlowBackend.SSA) {
+                        FlowMetrics methodMetrics = new FlowMetrics();
+                        ACTIVE_METRICS.set(methodMetrics);
+                        PredicateBudget predicateBudget = new PredicateBudget(predicatePolicy.costBudget());
+                        LoopProfile loopProfile = loopProfile(method);
+                        boolean structurallyFlattened = false;
+                        boolean partiallyFlattened = false;
+                        boolean compactStructuralLayer = false;
+                        // Preserve the layout-sensitive emitter for production flow protection. Frost-IR
+                        // remains available for the transformations that benefit from canonical SSA, while
+                        // the flow backend keeps encoded state and non-canonical dispatcher families.
+                        boolean compactFlattenCandidate = compactFlattening
+                                && maximumFlattenedMethodsPerClass > 0
+                                && flattenedMethodsInClass < maximumFlattenedMethodsPerClass;
+                        if (flatten && (heavy || compactFlattenCandidate)
+                                && random().nextInt(100) < flattenPolicy.probability()) {
+                            boolean flattened = false;
+                            long partialBefore = methodMetrics.partiallyFlattenedMethods.sum();
+                            if (hybridIrStackNormalization
+                                    && requiresIrStackNormalization(
+                                            predicateContext.owner(), method, flattenPolicy, loopProfile)) {
+                                long methodSeed = runSeed ^ classNode.name.hashCode()
+                                        ^ method.name.hashCode() ^ method.desc.hashCode()
+                                        ^ 0x51ACCA11L;
+                                var normalized = irAdapter.runPipeline(
+                                        classNode.name,
+                                        method,
+                                        List.of(
+                                                new SsaFlowFlatteningPass(
+                                                        flattenPolicy.minimumBlocks(),
+                                                        flattenPolicy.maximumBlocks(),
+                                                        flattenPolicy.maximumExceptionHandlers(),
+                                                        flattenPolicy.fakeStates(),
+                                                        ssaDispatcherGroups
+                                                ),
+                                                new SsaControlFlowShufflingPass()
+                                        ),
+                                        methodSeed
+                                );
+                                metrics.irImportNanos.add(normalized.metric("irImportNanos"));
+                                metrics.irPassNanos.add(normalized.metric("irPassNanos"));
+                                metrics.irLoweringNanos.add(normalized.metric("irLoweringNanos"));
+                                if (normalized.changed() && normalized.metric("flattenedMethods") > 0) {
+                                    IrMethodPassAdapter.publishBody(method, normalized.output().orElseThrow());
+                                    methodMetrics.flattenedMethods.add(normalized.metric("flattenedMethods"));
+                                    methodMetrics.fakeStates.add(normalized.metric("fakeStates"));
+                                    methodMetrics.hybridIrNormalizedMethods.increment();
+                                    flattened = true;
+                                } else if (!normalized.message().isBlank()) {
+                                    detail("Kept direct hybrid flow for {}.{} after adaptive IR normalization skipped: {}",
+                                            classNode.name, method.name, normalized.message());
+                                }
+                            }
+                            if (!flattened) {
+                                flattened = flattenMethod(
+                                        predicateContext, method, flattenPolicy, loopProfile);
+                            }
+                            if (flattened) {
+                                structurallyFlattened = true;
+                                partiallyFlattened = methodMetrics.partiallyFlattenedMethods.sum()
+                                        > partialBefore;
+                                loopProfile = loopProfile(method);
+                                if (compactFlattenCandidate) {
+                                    compactStructuralLayer = true;
+                                    flattenedMethodsInClass++;
+                                    methodMetrics.compactFlattenedMethods.increment();
+                                }
+                            }
+                        }
+                        // A successful direct or adaptive-IR flatten already contains an encoded
+                        // dispatcher, transition codecs, decoys/aliases, and the selected layout.
+                        // Stacking the remaining Hybrid structural layers repeats work, increases
+                        // runtime, and can even make the dispatcher easier for a decompiler to shape.
+                        // Methods that were not flattened retain the ordinary layered path below.
+                        boolean needsPartialReinforcement = partiallyFlattened && !compactStructuralLayer;
+                        boolean completeStructuralLayer = structurallyFlattened
+                                && !needsPartialReinforcement;
+                        if (needsPartialReinforcement) {
+                            compactPartialReinforcement(classNode.name, predicateContext, method,
+                                    loopProfile, maximumOutputInstructions);
+                        } else if (!completeStructuralLayer && !AccessHelper.isInitializer(method)) {
+                            if (exceptionGuards) {
+                                exceptionGuard(classNode.name, predicateContext, method, predicatePolicy,
+                                        predicateBudget, loopProfile, maximumOutputInstructions);
+                            }
+                            if (stackNoise) stackNoise(method);
+                        }
+                        if (!needsPartialReinforcement
+                                && !completeStructuralLayer && (lite || medium || heavy)) {
+                            opaqueGoto(classNode.name, predicateContext, method, predicatePolicy,
+                                    predicateBudget, loopProfile, maximumOutputInstructions);
+                        }
+                        if (!needsPartialReinforcement && !completeStructuralLayer && medium) {
+                            numberObfuscation(method);
+                        }
+                        if (!needsPartialReinforcement && !completeStructuralLayer
+                                && conditionalSwitchRate > 0 && maximumConditionalSwitches > 0) {
+                            conditionalToSwitch(method, conditionalSwitchRate,
+                                    maximumConditionalSwitches, maximumOutputInstructions);
+                        }
+                        if (!needsPartialReinforcement
+                                && !completeStructuralLayer && scatteredPredicates) {
+                            scatteredPredicates(classNode.name, predicateContext, method, predicateRate,
+                                    maxPredicatesPerMethod, predicatePolicy, predicateBudget, loopProfile,
+                                    maximumOutputInstructions);
+                        }
+                        if (method.instructions.size() > maximumOutputInstructions) {
+                            throw new IllegalStateException("Flow output exceeded configured instruction limit");
+                        }
+                        analyzeWithHeadroom(classNode.name, method, true);
+                        metrics.add(methodMetrics);
+                        changed = true;
+                        continue;
+                    }
+
                     long methodSeed = runSeed ^ classNode.name.hashCode() ^ method.name.hashCode() ^ method.desc.hashCode();
                     boolean flattenMethod = heavy && flatten && !AccessHelper.isInitializer(method)
                             && random().nextInt(100) < flattenPolicy.probability();
-                    SsaFlowObfuscationPass pass = new SsaFlowObfuscationPass(
-                            flattenMethod,
-                            exceptionGuards && !AccessHelper.isInitializer(method),
-                            heavy,
-                            new SsaFlowFlatteningPass(
+                    List<MethodPass> passes = new ArrayList<>();
+                    if (flattenMethod) {
+                        passes.add(new SsaFlowFlatteningPass(
                                     flattenPolicy.minimumBlocks(),
                                     flattenPolicy.maximumBlocks(),
                                     flattenPolicy.maximumExceptionHandlers(),
-                                    flattenPolicy.fakeStates()
-                            ),
-                            new SsaFlowExceptionPass(100, 1, predicateContext.keyB()),
-                            new SsaFlowSwitchPass(50),
-                            new SsaOpaquePredicatePass(
+                                    flattenPolicy.fakeStates(),
+                                    ssaDispatcherGroups
+                        ));
+                    }
+                    if (conditionalSwitchRate > 0 && maximumConditionalSwitches > 0) {
+                        passes.add(new SsaFlowSwitchPass(conditionalSwitchRate, maximumConditionalSwitches));
+                    }
+                    // A successful SSA flattener already owns the method's structural topology.
+                    // Adding a synthetic caught-null region afterward repeats dispatcher work and
+                    // expands every flattened method; retain it for the unflattened fallback path.
+                    if (exceptionGuards && !flattenMethod && !AccessHelper.isInitializer(method)) {
+                        passes.add(new SsaFlowExceptionPass(100, 1, predicateContext.keyB()));
+                    }
+                    passes.add(new SsaOpaquePredicatePass(
                                     lite || medium || heavy,
-                                    heavy,
+                                    scatteredPredicates,
                                     predicateRate,
                                     maxPredicatesPerMethod,
                                     predicateContext.keyA(),
                                     config.getOption("predicate-families", "arithmetic,bitwise,reversible"),
                                     config.getOption("predicate-sources", "volatile,thread,environment,time"),
                                     predicatePolicy.camouflageRate()
-                            )
-                    );
-                    var irResult = irAdapter.run(classNode.name, method, pass, methodSeed);
+                    ));
+                    if (getBooleanOption(config, "ssa-shuffle-layout", true)) {
+                        passes.add(new SsaControlFlowShufflingPass());
+                    }
+                    var irResult = irAdapter.runPipeline(classNode.name, method, passes, methodSeed);
+                    metrics.irImportNanos.add(irResult.metric("irImportNanos"));
+                    metrics.irPassNanos.add(irResult.metric("irPassNanos"));
+                    metrics.irLoweringNanos.add(irResult.metric("irLoweringNanos"));
                     if (irResult.status() == IrMethodPassAdapter.Status.UNSUPPORTED
                             || irResult.status() == IrMethodPassAdapter.Status.PASS_FAILED
                             || irResult.status() == IrMethodPassAdapter.Status.LOWERING_FAILED) {
@@ -172,23 +373,30 @@ public class FlowObfuscationTransformer extends Transformer {
 
                     MethodNode transformed = irResult.output().orElse(method);
                     boolean methodChanged = irResult.changed();
+                    boolean completeSsaStructuralLayer = irResult.metric("flattenedMethods") > 0;
+                    boolean postLoweringMutation = false;
                     if (irResult.changed()) {
                         metrics.predicates.add(irResult.metric("predicates"));
                         metrics.flattenedMethods.add(irResult.metric("flattenedMethods"));
                         metrics.fakeStates.add(irResult.metric("fakeStates"));
                     }
-                    if (!AccessHelper.isInitializer(transformed) && stackNoise) {
+                    if (!completeSsaStructuralLayer
+                            && !AccessHelper.isInitializer(transformed) && stackNoise) {
                         stackNoise(transformed);
                         methodChanged = true;
+                        postLoweringMutation = true;
                     }
-                    if (medium) {
+                    if (!completeSsaStructuralLayer && medium) {
                         numberObfuscation(transformed);
                         methodChanged = true;
+                        postLoweringMutation = true;
                     }
                     if (transformed.instructions.size() > maximumOutputInstructions) {
                         throw new IllegalStateException("SSA flow output exceeded configured instruction limit");
                     }
-                    analyzeWithHeadroom(classNode.name, transformed, true);
+                    // The Frost-IR emitter already verifies its output. Verify again only when a
+                    // layout-sensitive ASM layer changed the lowered method afterwards.
+                    if (postLoweringMutation) analyzeWithHeadroom(classNode.name, transformed, true);
                     if (methodChanged) {
                         classNode.methods.set(methodIndex, transformed);
                         changed = true;
@@ -207,11 +415,23 @@ public class FlowObfuscationTransformer extends Transformer {
                 ACTIVE_RANDOM.remove();
                 ACTIVE_CLASS_KEYS.remove();
                 ACTIVE_METRICS.remove();
+                ACTIVE_THREADED_SEEDS.remove();
+                ACTIVE_SEED_PREFERENCE.remove();
             }
         });
         if (metrics.skippedMethods.sum() > 0) {
             log("Safely retained {} method(s) that were not compatible with the selected flow policy",
                     metrics.skippedMethods.sum());
+        }
+    }
+
+    private FlowBackend flowBackend(TransformerConfig config) {
+        String configured = config.getOption("backend", "hybrid").trim().toUpperCase(Locale.ROOT);
+        try {
+            return FlowBackend.valueOf(configured);
+        } catch (IllegalArgumentException ignored) {
+            log("Ignoring unknown flow backend '{}'; using hybrid", configured);
+            return FlowBackend.HYBRID;
         }
     }
 
@@ -224,6 +444,18 @@ public class FlowObfuscationTransformer extends Transformer {
                             PredicateBudget predicateBudget,
                             LoopProfile loopProfile,
                             int maximumOutputInstructions) {
+        opaqueGoto(owner, context, method, predicatePolicy, predicateBudget,
+                loopProfile, maximumOutputInstructions, Integer.MAX_VALUE);
+    }
+
+    private void opaqueGoto(String owner,
+                            PredicateClassContext context,
+                            MethodNode method,
+                            PredicatePolicy predicatePolicy,
+                            PredicateBudget predicateBudget,
+                            LoopProfile loopProfile,
+                            int maximumOutputInstructions,
+                            int maximum) {
         List<JumpInsnNode> gotos = new ArrayList<>();
         AbstractInsnNode insn = method.instructions.getFirst();
         while (insn != null) {
@@ -233,7 +465,11 @@ public class FlowObfuscationTransformer extends Transformer {
             insn = insn.getNext();
         }
 
+        int converted = 0;
         for (JumpInsnNode go : gotos) {
+            if (converted >= maximum) {
+                break;
+            }
             if (predicateBudget.remaining() <= 0) {
                 break;
             }
@@ -261,7 +497,33 @@ public class FlowObfuscationTransformer extends Transformer {
 
             method.instructions.insertBefore(go, replacement);
             method.instructions.remove(go);
+            converted++;
         }
+    }
+
+    private void compactPartialReinforcement(String owner,
+                                             PredicateClassContext context,
+                                             MethodNode method,
+                                             LoopProfile loopProfile,
+                                             int maximumOutputInstructions) {
+        PredicatePolicy policy = new PredicatePolicy(
+                Set.of(),
+                orderedEnumSet(PredicateFamily.class,
+                        EnumSet.of(PredicateFamily.ARGUMENT_DERIVED,
+                                PredicateFamily.REVERSIBLE, PredicateFamily.MODULAR)),
+                8,
+                0,
+                20,
+                false,
+                3,
+                false
+        );
+        PredicateBudget budget = new PredicateBudget(policy.costBudget());
+        opaqueGoto(owner, context, method, policy, budget, loopProfile,
+                maximumOutputInstructions, 2);
+        conditionalToSwitch(method, 35, 1, maximumOutputInstructions);
+        scatteredPredicates(owner, context, method, 8, 1, policy, budget,
+                loopProfile, maximumOutputInstructions);
     }
 
     // endregion
@@ -292,44 +554,46 @@ public class FlowObfuscationTransformer extends Transformer {
 
     // region Heavy: conditional-to-switch
 
-    private void conditionalToSwitch(MethodNode method) {
+    private void conditionalToSwitch(MethodNode method, int probability, int maximum,
+                                     int maximumOutputInstructions) {
         List<JumpInsnNode> conditionals = new ArrayList<>();
         AbstractInsnNode insn = method.instructions.getFirst();
         while (insn != null) {
             int op = insn.getOpcode();
-            if (op == Opcodes.IFEQ || op == Opcodes.IFNE) {
+            if (op >= Opcodes.IFEQ && op <= Opcodes.IFLE) {
                 conditionals.add((JumpInsnNode) insn);
             }
             insn = insn.getNext();
         }
 
+        int converted = 0;
         for (JumpInsnNode jump : conditionals) {
-            if (random().nextBoolean()) continue;
+            if (converted >= maximum || random().nextInt(100) >= probability) continue;
+            // Nine additional nodes replace the original conditional. Check before allocating a
+            // local so a size-budget skip leaves the method completely untouched.
+            if (method.instructions.size() + 9 > maximumOutputInstructions) break;
 
             LabelNode target = jump.label;
-            int opcode = jump.getOpcode();
             int conditionSlot = ASMHelper.allocateLocal(method, 1);
-            LabelNode zero = new LabelNode(new Label());
+            LabelNode matched = new LabelNode(new Label());
             LabelNode fall = new LabelNode(new Label());
             LabelNode dispatch = new LabelNode(new Label());
-            LabelNode[] keys = opcode == Opcodes.IFEQ
-                    ? new LabelNode[]{target, fall}
-                    : new LabelNode[]{fall, target};
 
             InsnList replacement = new InsnList();
             replacement.add(new VarInsnNode(Opcodes.ISTORE, conditionSlot));
             replacement.add(new VarInsnNode(Opcodes.ILOAD, conditionSlot));
-            replacement.add(new JumpInsnNode(Opcodes.IFEQ, zero));
-            replacement.add(new InsnNode(Opcodes.ICONST_1));
-            replacement.add(new JumpInsnNode(Opcodes.GOTO, dispatch));
-            replacement.add(zero);
+            replacement.add(new JumpInsnNode(jump.getOpcode(), matched));
             replacement.add(new InsnNode(Opcodes.ICONST_0));
+            replacement.add(new JumpInsnNode(Opcodes.GOTO, dispatch));
+            replacement.add(matched);
+            replacement.add(new InsnNode(Opcodes.ICONST_1));
             replacement.add(dispatch);
-            replacement.add(new TableSwitchInsnNode(0, 1, fall, keys));
+            replacement.add(new TableSwitchInsnNode(0, 1, fall, fall, target));
             replacement.add(fall);
 
             method.instructions.insertBefore(jump, replacement);
             method.instructions.remove(jump);
+            converted++;
         }
     }
 
@@ -489,37 +753,39 @@ public class FlowObfuscationTransformer extends Transformer {
             ));
         }
 
-        MethodNode clinit = null;
-        for (MethodNode method : classNode.methods) {
-            if (method.name.equals("<clinit>")) {
-                clinit = method;
-                break;
+        if (stateField != null || tableField != null) {
+            MethodNode clinit = null;
+            for (MethodNode method : classNode.methods) {
+                if (method.name.equals("<clinit>")) {
+                    clinit = method;
+                    break;
+                }
             }
-        }
-        if (clinit == null) {
-            clinit = new MethodNode(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
-            clinit.instructions.add(new InsnNode(Opcodes.RETURN));
-            classNode.methods.add(clinit);
-        }
+            if (clinit == null) {
+                clinit = new MethodNode(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+                clinit.instructions.add(new InsnNode(Opcodes.RETURN));
+                classNode.methods.add(clinit);
+            }
 
-        InsnList init = new InsnList();
-        if (stateField != null) {
-            init.add(new LdcInsnNode(Type.getObjectType(classNode.name)));
-            init.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/System", "identityHashCode",
-                    "(Ljava/lang/Object;)I", false));
-            init.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false));
-            init.add(new InsnNode(Opcodes.L2I));
-            init.add(new InsnNode(Opcodes.IXOR));
-            init.add(new LdcInsnNode(keyA));
-            init.add(new InsnNode(Opcodes.IXOR));
-            init.add(new FieldInsnNode(Opcodes.PUTSTATIC, classNode.name, stateField, "I"));
+            InsnList init = new InsnList();
+            if (stateField != null) {
+                init.add(new LdcInsnNode(Type.getObjectType(classNode.name)));
+                init.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/System", "identityHashCode",
+                        "(Ljava/lang/Object;)I", false));
+                init.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false));
+                init.add(new InsnNode(Opcodes.L2I));
+                init.add(new InsnNode(Opcodes.IXOR));
+                init.add(new LdcInsnNode(keyA));
+                init.add(new InsnNode(Opcodes.IXOR));
+                init.add(new FieldInsnNode(Opcodes.PUTSTATIC, classNode.name, stateField, "I"));
+            }
+            if (tableField != null) {
+                appendTableInitialization(init, classNode.name, tableField, keyA, keyB);
+            }
+            clinit.instructions.insert(init);
         }
-        if (tableField != null) {
-            appendTableInitialization(init, classNode.name, tableField, keyA, keyB);
-        }
-        clinit.instructions.insert(init);
         if (helperName != null) {
-            classNode.methods.add(predicateHelper(helperName));
+            classNode.methods.add(predicateHelper(helperName, keyA, keyB));
         }
         return new PredicateClassContext(
                 classNode.name,
@@ -550,7 +816,7 @@ public class FlowObfuscationTransformer extends Transformer {
         init.add(new FieldInsnNode(Opcodes.PUTSTATIC, owner, tableField, "[I"));
     }
 
-    private MethodNode predicateHelper(String name) {
+    private MethodNode predicateHelper(String name, int keyA, int keyB) {
         MethodNode helper = new MethodNode(
                 Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
                 name,
@@ -558,17 +824,106 @@ public class FlowObfuscationTransformer extends Transformer {
                 null,
                 null
         );
+        int recipe = helperRecipe(keyA);
+        int odd = keyA | 1;
+        int add = helperAdd(keyA, keyB);
+        int rotate = helperRotate(keyA);
         helper.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
-        helper.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
-        helper.instructions.add(new InsnNode(Opcodes.IXOR));
-        helper.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
-        helper.instructions.add(new InsnNode(Opcodes.IXOR));
-        helper.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
-        helper.instructions.add(new InsnNode(Opcodes.IXOR));
+        switch (recipe) {
+            case 0 -> {
+                helper.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+                helper.instructions.add(new InsnNode(Opcodes.IXOR));
+                helper.instructions.add(new LdcInsnNode(odd));
+                helper.instructions.add(new InsnNode(Opcodes.IMUL));
+                helper.instructions.add(new LdcInsnNode(add));
+                helper.instructions.add(new InsnNode(Opcodes.IADD));
+                appendIntegerRotate(helper.instructions, "rotateLeft", rotate);
+            }
+            case 1 -> {
+                helper.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+                helper.instructions.add(new InsnNode(Opcodes.IXOR));
+                appendIntegerRotate(helper.instructions, "rotateLeft", rotate);
+                helper.instructions.add(new LdcInsnNode(odd));
+                helper.instructions.add(new InsnNode(Opcodes.IMUL));
+                helper.instructions.add(new LdcInsnNode(add));
+                helper.instructions.add(new InsnNode(Opcodes.IADD));
+            }
+            default -> {
+                helper.instructions.add(new LdcInsnNode(add));
+                helper.instructions.add(new InsnNode(Opcodes.IADD));
+                helper.instructions.add(new LdcInsnNode(odd));
+                helper.instructions.add(new InsnNode(Opcodes.IMUL));
+                appendIntegerRotate(helper.instructions, "rotateLeft", rotate);
+                helper.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+                helper.instructions.add(new InsnNode(Opcodes.IXOR));
+            }
+        }
         helper.instructions.add(new InsnNode(Opcodes.IRETURN));
         helper.maxLocals = 2;
-        helper.maxStack = 2;
+        helper.maxStack = 3;
         return helper;
+    }
+
+    private void appendInterproceduralInverse(InsnList list, PredicateClassContext context) {
+        int keyA = context.keyA();
+        int keyB = context.keyB();
+        int recipe = helperRecipe(keyA);
+        int inverse = multiplicativeInverse(keyA | 1);
+        int add = helperAdd(keyA, keyB);
+        int rotate = helperRotate(keyA);
+        switch (recipe) {
+            case 0 -> {
+                appendIntegerRotate(list, "rotateRight", rotate);
+                list.add(new LdcInsnNode(add));
+                list.add(new InsnNode(Opcodes.ISUB));
+                list.add(new LdcInsnNode(inverse));
+                list.add(new InsnNode(Opcodes.IMUL));
+                list.add(new LdcInsnNode(keyB));
+                list.add(new InsnNode(Opcodes.IXOR));
+            }
+            case 1 -> {
+                list.add(new LdcInsnNode(add));
+                list.add(new InsnNode(Opcodes.ISUB));
+                list.add(new LdcInsnNode(inverse));
+                list.add(new InsnNode(Opcodes.IMUL));
+                appendIntegerRotate(list, "rotateRight", rotate);
+                list.add(new LdcInsnNode(keyB));
+                list.add(new InsnNode(Opcodes.IXOR));
+            }
+            default -> {
+                list.add(new LdcInsnNode(keyB));
+                list.add(new InsnNode(Opcodes.IXOR));
+                appendIntegerRotate(list, "rotateRight", rotate);
+                list.add(new LdcInsnNode(inverse));
+                list.add(new InsnNode(Opcodes.IMUL));
+                list.add(new LdcInsnNode(add));
+                list.add(new InsnNode(Opcodes.ISUB));
+            }
+        }
+    }
+
+    private void appendIntegerRotate(InsnList list, String method, int distance) {
+        list.add(new LdcInsnNode(distance));
+        list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Integer", method, "(II)I", false));
+    }
+
+    private int helperRecipe(int key) {
+        return Math.floorMod(key, 3);
+    }
+
+    private int helperAdd(int keyA, int keyB) {
+        return Integer.rotateLeft(keyA, 7) ^ keyB;
+    }
+
+    private int helperRotate(int key) {
+        return ((key >>> 1) & 30) + 1;
+    }
+
+    /** Multiplicative inverse modulo 2^32; the input is always odd. */
+    private int multiplicativeInverse(int odd) {
+        int inverse = odd;
+        for (int i = 0; i < 5; i++) inverse *= 2 - odd * inverse;
+        return inverse;
     }
 
     private String uniqueFieldName(ClassNode classNode) {
@@ -672,6 +1027,12 @@ public class FlowObfuscationTransformer extends Transformer {
     }
 
     private ValueSource selectValueSource(PredicateClassContext context, MethodNode method) {
+        Map<MethodNode, Integer> threadedSeeds = ACTIVE_THREADED_SEEDS.get();
+        Integer threadedSeed = threadedSeeds == null ? null : threadedSeeds.get(method);
+        int preference = Objects.requireNonNullElse(ACTIVE_SEED_PREFERENCE.get(), 0);
+        if (threadedSeed != null && random().nextInt(100) < preference) {
+            return new ValueSource(ValueKind.INT, threadedSeed, 0);
+        }
         List<ValueSource> sources = new ArrayList<>();
         int local = (method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0;
         if ((method.access & Opcodes.ACC_STATIC) == 0 && !AccessHelper.isInitializer(method)) {
@@ -810,6 +1171,7 @@ public class FlowObfuscationTransformer extends Transformer {
             }
             case INTERPROCEDURAL -> {
                 appendValue(list, context, source);
+                list.add(new InsnNode(Opcodes.DUP));
                 list.add(new LdcInsnNode(context.keyB()));
                 list.add(new MethodInsnNode(
                         Opcodes.INVOKESTATIC,
@@ -818,6 +1180,8 @@ public class FlowObfuscationTransformer extends Transformer {
                         "(II)I",
                         false
                 ));
+                appendInterproceduralInverse(list, context);
+                list.add(new InsnNode(Opcodes.IXOR));
             }
         }
     }
@@ -1023,13 +1387,27 @@ public class FlowObfuscationTransformer extends Transformer {
         int[] states = style == DispatcherStyle.LOOKUP
                 ? uniqueRandomStates(blocks.size())
                 : sequentialStates(blocks.size());
+        int liveAliasParameter = !partial && style == DispatcherStyle.LOOKUP
+                && policy.compactStateCodec() && policy.compactLiveStateAlias()
+                ? firstIntParameterSlot(method) : -1;
+        List<SwitchEntry> liveAliases = List.of();
+        if (liveAliasParameter >= 0) {
+            Set<Integer> usedStates = Arrays.stream(states).boxed()
+                    .collect(java.util.stream.Collectors.toSet());
+            int aliasState;
+            do {
+                aliasState = random().nextInt();
+            } while (!usedStates.add(aliasState));
+            liveAliases = List.of(new SwitchEntry(aliasState, null));
+        }
         StateCodec codec = new StateCodec(
                 ASMHelper.allocateLocal(method, 1),
-                ASMHelper.allocateLocal(method, 1),
-                ASMHelper.allocateLocal(method, 1),
+                policy.compactStateCodec() ? -1 : ASMHelper.allocateLocal(method, 1),
+                policy.compactStateCodec() ? -1 : ASMHelper.allocateLocal(method, 1),
                 classContext.keyA(),
                 classContext.keyB(),
-                policy.stateReencodeRate()
+                policy.stateReencodeRate(),
+                policy.compactStateCodec()
         );
         LabelNode dispatch = new LabelNode(new Label());
         LabelNode invalidState = new LabelNode(new Label());
@@ -1038,6 +1416,9 @@ public class FlowObfuscationTransformer extends Transformer {
         for (int index = 0; index < blocks.size(); index++) {
             caseLabels[index] = new LabelNode(new Label());
             method.instructions.insertBefore(blocks.get(index).start(), caseLabels[index]);
+        }
+        if (!liveAliases.isEmpty()) {
+            liveAliases = List.of(new SwitchEntry(liveAliases.getFirst().key(), caseLabels[0]));
         }
 
         for (int index = 0; index < blocks.size(); index++) {
@@ -1112,6 +1493,9 @@ public class FlowObfuscationTransformer extends Transformer {
         header.add(localInitializers);
         if (partial) {
             header.add(new JumpInsnNode(Opcodes.GOTO, caseLabels[0]));
+        } else if (!liveAliases.isEmpty()) {
+            header.add(liveAliasStateAssignment(codec, states[0], liveAliases.getFirst().key(),
+                    liveAliasParameter));
         } else {
             header.add(stateAssignment(codec, states[0]));
             header.add(new JumpInsnNode(Opcodes.GOTO, dispatch));
@@ -1123,6 +1507,7 @@ public class FlowObfuscationTransformer extends Transformer {
                 style,
                 states,
                 caseLabels,
+                liveAliases,
                 fakeLabels,
                 invalidState,
                 method
@@ -1156,8 +1541,46 @@ public class FlowObfuscationTransformer extends Transformer {
                 metrics.partiallyFlattenedMethods.increment();
             }
             metrics.fakeStates.add(fakeCount);
+            metrics.liveDispatcherAliases.add(liveAliases.size());
         }
         return true;
+    }
+
+    /**
+     * The layout-sensitive emitter requires an empty JVM operand stack at dispatcher case
+     * boundaries. Typed Frost-IR can turn stack phis into ordinary locals, so pay for one IR
+     * import/lowering only when an otherwise eligible method has such a boundary. Most methods
+     * stay on the direct fast path.
+     */
+    private boolean requiresIrStackNormalization(String owner,
+                                                 MethodNode method,
+                                                 FlattenPolicy policy,
+                                                 LoopProfile loopProfile) throws AnalyzerException {
+        if (AccessHelper.isInitializer(method)
+                || method.tryCatchBlocks != null && !method.tryCatchBlocks.isEmpty()
+                || containsLegacySubroutine(method)) {
+            return false;
+        }
+        List<BasicBlock> blocks = splitBasicBlocks(method);
+        if (blocks.size() < policy.minimumBlocks() || blocks.size() > policy.maximumBlocks()) {
+            return false;
+        }
+        int complexity = cfgComplexity(blocks, loopProfile);
+        if (complexity < policy.minimumComplexity()
+                || complexity > policy.costBudget()
+                || method.instructions.size() + blocks.size() * 18 + 96
+                > policy.maximumOutputInstructions()) {
+            return false;
+        }
+        Frame<BasicValue>[] frames = analyzeWithHeadroom(owner, method, false);
+        for (BasicBlock block : blocks) {
+            int instructionIndex = method.instructions.indexOf(block.firstExecutable());
+            if (instructionIndex >= 0 && frames[instructionIndex] != null
+                    && frames[instructionIndex].getStackSize() != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private int cfgComplexity(List<BasicBlock> blocks, LoopProfile loopProfile) {
@@ -1172,6 +1595,25 @@ public class FlowObfuscationTransformer extends Transformer {
             }
             if (loopProfile.isHot(block.firstExecutable())) {
                 score += 2;
+            }
+        }
+        return score;
+    }
+
+    private int compactFlattenScore(MethodNode method) {
+        if (AccessHelper.isInitializer(method)
+                || method.tryCatchBlocks != null && !method.tryCatchBlocks.isEmpty()
+                || containsLegacySubroutine(method)) {
+            return Integer.MIN_VALUE;
+        }
+        LoopProfile loops = loopProfile(method);
+        int score = loops.hotInstructions().isEmpty() ? 100_000 : 0;
+        score += Math.min(method.instructions.size(), 1_000);
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction instanceof TableSwitchInsnNode || instruction instanceof LookupSwitchInsnNode) {
+                score += 24;
+            } else if (instruction instanceof JumpInsnNode jump) {
+                score += jump.getOpcode() == Opcodes.GOTO ? 2 : 8;
             }
         }
         return score;
@@ -1236,9 +1678,17 @@ public class FlowObfuscationTransformer extends Transformer {
 
     private void appendDecodedState(InsnList list, StateCodec codec) {
         list.add(new VarInsnNode(Opcodes.ILOAD, codec.stateSlot()));
-        list.add(new VarInsnNode(Opcodes.ILOAD, codec.addSlot()));
+        if (codec.compact()) {
+            list.add(new LdcInsnNode(codec.classAddKey()));
+        } else {
+            list.add(new VarInsnNode(Opcodes.ILOAD, codec.addSlot()));
+        }
         list.add(new InsnNode(Opcodes.ISUB));
-        list.add(new VarInsnNode(Opcodes.ILOAD, codec.xorSlot()));
+        if (codec.compact()) {
+            list.add(new LdcInsnNode(codec.classXorKey()));
+        } else {
+            list.add(new VarInsnNode(Opcodes.ILOAD, codec.xorSlot()));
+        }
         list.add(new InsnNode(Opcodes.IXOR));
     }
 
@@ -1246,6 +1696,7 @@ public class FlowObfuscationTransformer extends Transformer {
                                   DispatcherStyle style,
                                   int[] states,
                                   LabelNode[] caseLabels,
+                                  List<SwitchEntry> liveAliases,
                                   LabelNode[] fakeLabels,
                                   LabelNode invalidState,
                                   MethodNode method) {
@@ -1254,6 +1705,7 @@ public class FlowObfuscationTransformer extends Transformer {
                     list,
                     states,
                     caseLabels,
+                    liveAliases,
                     fakeLabels,
                     invalidState
             );
@@ -1286,6 +1738,7 @@ public class FlowObfuscationTransformer extends Transformer {
     private void appendLookupDispatcher(InsnList list,
                                         int[] states,
                                         LabelNode[] caseLabels,
+                                        List<SwitchEntry> liveAliases,
                                         LabelNode[] fakeLabels,
                                         LabelNode invalidState) {
         List<SwitchEntry> entries = new ArrayList<>();
@@ -1294,6 +1747,8 @@ public class FlowObfuscationTransformer extends Transformer {
             entries.add(new SwitchEntry(states[index], caseLabels[index]));
             used.add(states[index]);
         }
+        entries.addAll(liveAliases);
+        liveAliases.forEach(alias -> used.add(alias.key()));
         for (LabelNode fakeLabel : fakeLabels) {
             int key;
             do {
@@ -1358,7 +1813,9 @@ public class FlowObfuscationTransformer extends Transformer {
         System.arraycopy(caseLabels, 0, allLabels, 0, caseLabels.length);
         System.arraycopy(fakeLabels, 0, allLabels, caseLabels.length, fakeLabels.length);
         int indexSlot = ASMHelper.allocateLocal(method, 1);
-        int groups = split ? 2 : Math.max(2, Math.min(8, (total + 5) / 6));
+        // Never create more second-level groups than live/fake cases. HotSpot rejects the
+        // resulting zero-pair LOOKUPSWITCH even though ASM's structural analyzer accepts it.
+        int groups = nestedDispatcherGroupCount(total, split);
         LabelNode[] groupLabels = new LabelNode[groups];
         for (int group = 0; group < groups; group++) {
             groupLabels[group] = new LabelNode(new Label());
@@ -1381,6 +1838,12 @@ public class FlowObfuscationTransformer extends Transformer {
                     entries.stream().map(SwitchEntry::label).toArray(LabelNode[]::new)
             ));
         }
+    }
+
+    static int nestedDispatcherGroupCount(int total, boolean split) {
+        if (total <= 0) throw new IllegalArgumentException("Dispatcher requires at least one case");
+        int requestedGroups = split ? 2 : Math.max(2, Math.min(8, (total + 5) / 6));
+        return Math.max(1, Math.min(total, requestedGroups));
     }
 
     private void appendFakeStateBodies(InsnList list,
@@ -1836,6 +2299,12 @@ public class FlowObfuscationTransformer extends Transformer {
     }
 
     private InsnList stateAssignment(StateCodec codec, int state) {
+        if (codec.compact()) {
+            InsnList result = new InsnList();
+            result.add(new LdcInsnNode((state ^ codec.classXorKey()) + codec.classAddKey()));
+            result.add(new VarInsnNode(Opcodes.ISTORE, codec.stateSlot()));
+            return result;
+        }
         boolean reencode = random().nextInt(100) < codec.reencodeRate();
         int xorKey = reencode
                 ? codec.classXorKey() ^ random().nextInt()
@@ -1866,6 +2335,37 @@ public class FlowObfuscationTransformer extends Transformer {
             result.add(new VarInsnNode(Opcodes.ISTORE, codec.xorSlot()));
         }
         return result;
+    }
+
+    private InsnList liveAliasStateAssignment(StateCodec codec, int primaryState, int aliasState,
+                                              int parameterSlot) {
+        InsnList result = new InsnList();
+        result.add(new VarInsnNode(Opcodes.ILOAD, parameterSlot));
+        result.add(new InsnNode(Opcodes.ICONST_1));
+        result.add(new InsnNode(Opcodes.IAND));
+        result.add(new LdcInsnNode(primaryState ^ aliasState));
+        result.add(new InsnNode(Opcodes.IMUL));
+        result.add(new LdcInsnNode(primaryState));
+        result.add(new InsnNode(Opcodes.IXOR));
+        result.add(new LdcInsnNode(codec.classXorKey()));
+        result.add(new InsnNode(Opcodes.IXOR));
+        result.add(new LdcInsnNode(codec.classAddKey()));
+        result.add(new InsnNode(Opcodes.IADD));
+        result.add(new VarInsnNode(Opcodes.ISTORE, codec.stateSlot()));
+        return result;
+    }
+
+    private int firstIntParameterSlot(MethodNode method) {
+        int slot = (method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0;
+        for (Type argument : Type.getArgumentTypes(method.desc)) {
+            int sort = argument.getSort();
+            if (sort == Type.BOOLEAN || sort == Type.BYTE || sort == Type.CHAR
+                    || sort == Type.SHORT || sort == Type.INT) {
+                return slot;
+            }
+            slot += argument.getSize();
+        }
+        return -1;
     }
 
     private boolean containsLegacySubroutine(MethodNode method) {
@@ -2034,6 +2534,8 @@ public class FlowObfuscationTransformer extends Transformer {
                 clamp(getIntOption(config, "partial-flattening-rate", 35), 0, 100),
                 clamp(getIntOption(config, "partial-region-rate", 55), 0, 100),
                 getBooleanOption(config, "flatten-hot-loops", false),
+                getBooleanOption(config, "compact-state-codec", false),
+                getBooleanOption(config, "compact-live-state-alias", false),
                 clamp(getIntOption(config, "state-reencode-rate", 75), 0, 100),
                 clamp(getIntOption(config, "fake-dispatcher-states", 3), 0, 64),
                 clamp(getIntOption(config, "block-clone-rate", 30), 0, 100),
@@ -2065,6 +2567,15 @@ public class FlowObfuscationTransformer extends Transformer {
         COMPUTED,
         NESTED,
         SPLIT
+    }
+
+    private enum FlowBackend {
+        /** Production backend using the layout-sensitive direct bytecode flow emitter. */
+        HYBRID,
+        /** Compatibility name for the pre-SSA layout-sensitive emitter. */
+        LEGACY,
+        /** Experimental fully imported and re-lowered Frost-IR flow backend. */
+        SSA
     }
 
     private enum ValueKind {
@@ -2209,9 +2720,11 @@ public class FlowObfuscationTransformer extends Transformer {
                                  int minimumComplexity,
                                  int costBudget,
                                  int maximumOutputInstructions,
-                                 int partialRate,
+                                  int partialRate,
                                  int partialRegionRate,
                                  boolean flattenHotLoops,
+                                 boolean compactStateCodec,
+                                 boolean compactLiveStateAlias,
                                  int stateReencodeRate,
                                  int fakeStates,
                                  int blockCloneRate,
@@ -2223,7 +2736,8 @@ public class FlowObfuscationTransformer extends Transformer {
                               int addSlot,
                               int classXorKey,
                               int classAddKey,
-                              int reencodeRate) {
+                              int reencodeRate,
+                              boolean compact) {
     }
 
     private record SwitchEntry(int key, LabelNode label) {
@@ -2278,12 +2792,28 @@ public class FlowObfuscationTransformer extends Transformer {
         private final LongAdder partiallyFlattenedMethods = new LongAdder();
         private final LongAdder fakeStates = new LongAdder();
         private final LongAdder skippedMethods = new LongAdder();
+        private final LongAdder irImportNanos = new LongAdder();
+        private final LongAdder irPassNanos = new LongAdder();
+        private final LongAdder irLoweringNanos = new LongAdder();
+        private final LongAdder hybridIrNormalizedMethods = new LongAdder();
+        private final LongAdder compactFlattenedMethods = new LongAdder();
+        private final LongAdder liveDispatcherAliases = new LongAdder();
+        private final LongAdder threadedSeedMethods = new LongAdder();
+        private final LongAdder threadedSeedCallsites = new LongAdder();
 
         private void add(FlowMetrics other) {
             predicates.add(other.predicates.sum());
             flattenedMethods.add(other.flattenedMethods.sum());
             partiallyFlattenedMethods.add(other.partiallyFlattenedMethods.sum());
             fakeStates.add(other.fakeStates.sum());
+            irImportNanos.add(other.irImportNanos.sum());
+            irPassNanos.add(other.irPassNanos.sum());
+            irLoweringNanos.add(other.irLoweringNanos.sum());
+            hybridIrNormalizedMethods.add(other.hybridIrNormalizedMethods.sum());
+            compactFlattenedMethods.add(other.compactFlattenedMethods.sum());
+            liveDispatcherAliases.add(other.liveDispatcherAliases.sum());
+            threadedSeedMethods.add(other.threadedSeedMethods.sum());
+            threadedSeedCallsites.add(other.threadedSeedCallsites.sum());
         }
     }
 

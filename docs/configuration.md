@@ -156,10 +156,23 @@ transformers:
 
   flow-obfuscation:
     enabled: true
+    # hybrid keeps the layout-sensitive high-strength emitter; ssa is experimental.
+    backend: "hybrid"
+    ssa-shuffle-layout: true
+    ssa-dispatcher-groups: 2
     mode: "heavy"
     exception-guards: true
     stack-noise: true
+    scattered-predicates: true
+    conditional-switch-rate: 50
+    max-conditional-switches-per-method: 32
+    interprocedural-seed-threading: true
+    seed-threading-rate: 30
+    min-seeded-methods-per-class: 1
+    max-seeded-methods-per-class: 12
+    seed-source-preference: 75
     flatten: true
+    hybrid-ir-stack-normalization: true
     flatten-probability: 45
     flatten-min-blocks: 3
     flatten-max-blocks: 48
@@ -169,6 +182,8 @@ transformers:
     partial-flattening-rate: 45
     partial-region-rate: 55
     flatten-hot-loops: false
+    compact-state-codec: false
+    compact-live-state-alias: false
     state-reencode-rate: 60
     fake-dispatcher-states: 2
     block-clone-rate: 15
@@ -221,6 +236,9 @@ transformers:
 
   anti-debug:
     enabled: true
+    coverage: "entrypoints"
+    max-guards-per-class: 2
+    failure-action: "warn"
     check-arguments: true
     check-debug-classes: true
     check-stack: true
@@ -405,20 +423,32 @@ Frostfuscator scans `plugins/` by default and also scans directories listed in `
 
 ## Notes
 
+- Production profile policy is deliberately non-monotonic where stacking transforms would weaken efficiency or compatibility. Basic uses one compact direct dispatcher per class and no typed-IR import by default. Balanced retains bounded string splitting with heavy string encryption. Strong and Maximum disable string splitting because Condy already hides and JVM-caches strings; splitting first created hundreds of fragment methods that later passes protected again. Maximum keeps fake classes, resource compression, and resource encryption explicit opt-ins: downstream-protecting decoy classes caused multiplicative method/predicate growth, while transformed resource paths are not transparent to ordinary game/plugin class loaders. `jar-shrinker` remains enabled in Maximum.
+- Balanced spends its flow state budget on live `lookup`/`nested`/`split` dispatcher topology and uses no dead fake states or cloned decoy blocks. On the retained corpus this adds a CFR call-chain failure while reducing output versus the former lookup/table/computed plus two-fake-state policy.
+- Strong also selects the measured `lookup`/`nested`/`split` topology while retaining its bounded fake/clone budget; this raised its eight-shape result from seven to eight method failures. Maximum retains all five dispatcher families because removing its fake/clone budget reduced resistance from seven failures to four.
+- `bytecode-optimizer` runs first within the normal phase, before protection generators such as string splitting, method salting, or anti-decompiler. Optimizing the generated scaffolding afterward can change protection invariants and erase deliberate hostile structures; the optimizer is intended for original application bytecode only.
 - Keep exclusions for reflection, JNI, serialization, plugin entry points, and public APIs.
 - Keep `kotlin-metadata-remap` enabled whenever class, field, or method renaming is enabled for Kotlin applications. It synchronizes writable `kotlin.Metadata` class, callable, property, and type references with the emitted mappings.
 - `condy-indirection` requires Java 11 bytecode. It encrypts strings, numeric constants, class literals, method types, method handles, field metadata, and eligible `invokedynamic`/nested-Condy bootstrap arguments behind authenticated nested `ConstantDynamic` key/value chains. `immediate-numbers` also covers `ICONST`, `BIPUSH`, and related compact numeric opcodes. Constants resolve once on first use and are then cached by the JVM; constructor calls and final-field writes remain direct to preserve verifier semantics.
 - `mixed-boolean-arithmetic` generates randomized affine bijections and operand-dependent polynomial zero terms over Java's modular `int` and `long` rings. It covers add, subtract, multiply, bitwise operations, negation, integer branches, switch keys, and long comparisons. `rounds` is capped at 3, `polynomial-degree` at 5, and output is guarded by a 20,000-instruction ceiling plus a conservative 56 KB bytecode estimate to leave room below the JVM's 64 KB method limit. Floating-point expressions and reference comparisons are deliberately excluded because equivalent-looking rewrites can change IEEE-754 or identity semantics.
-- `thread-interleaved-flow` is disabled in the default and balanced configurations and enabled by strong/maximum profiles. It parallelizes only independent, side-effect-free primitive expression branches and rejoins before the original operation, with volatile capture/result registers providing explicit cross-thread visibility. `max-capture-slots` bounds generated constructor signatures as well as state-copying overhead. Keep its per-method limit low: each split schedules two common-pool tasks. Methods containing synchronization, monitors, exception handlers, impure operations, division/remainder, floating point, or reference expressions are deliberately retained unchanged. Because task scheduling can alter latency and resource usage even when values are identical, exclude latency-sensitive event loops and real-time paths.
+- `thread-interleaved-flow` is explicit opt-in in every production profile. It parallelizes only independent, side-effect-free primitive expression branches and rejoins before the original operation, with volatile capture/result registers providing explicit cross-thread visibility. `max-capture-slots` bounds generated constructor signatures as well as state-copying overhead. Each split still schedules two common-pool tasks, so enabling it can materially change latency and resource use even when values are identical. Methods containing synchronization, monitors, exception handlers, impure operations, division/remainder, floating point, or reference expressions are deliberately retained unchanged; never enable it on latency-sensitive event loops or real-time paths without application profiling.
 - `reflection-hiding.owner-prefixes` and `excluded-owners` use JVM internal names such as `java/nio/file`. The transformer validates public methods against the build JVM before converting a site, skips constructors, and leaves non-public APIs direct. Keep `java/io/PrintStream` excluded unless hiding console output is worth the startup and diagnostic overhead.
 - `reflection-hiding` uses encrypted MethodHandle bootstraps rather than `Method.invoke`, preserving primitive signatures and avoiding reflective argument arrays. It is ordered before general invokedynamic/reference hiding and remains compatible when those passes are enabled.
-- `flow-obfuscation.predicate-families` accepts `arithmetic`, `bitwise`, `reversible`, `modular`, `lookup-table`, `stateful`, `argument-derived`, and `interprocedural`. Lightweight families receive higher selection weight, while the per-method cost budget limits table and helper-based variants.
+- `flow-obfuscation.backend` accepts `hybrid`, `legacy`, or `ssa`. `hybrid` is the production default and retains the layout-sensitive encoded dispatcher/predicate emitter; `legacy` is its compatibility alias. `ssa` is an explicit development backend that runs related flow passes through one Frost-IR import/lowering transaction. `ssa-shuffle-layout` randomizes final IR block order, while `ssa-dispatcher-groups` selects one, two, or four keyed second-level dispatch groups. Existing SSA switch selectors are encoded with a randomly selected collision-free multiply/add/XOR/rotate bijection and their case keys are relabeled by the same codec. The standalone `flow-condition`, `flow-exception`, `flow-switch`, and `control-flow-shuffling` passes remain opt-in because hybrid already supplies stronger equivalents without repeated SSA round trips.
+- `hybrid-ir-stack-normalization` selectively sends only an otherwise flattenable method whose control-flow join carries JVM operand-stack values through the typed Frost-IR flattener. SSA consumes the stack phis directly and emits one grouped encoded dispatcher with shuffled layout and live alias states. Ordinary empty-stack methods remain on the direct ASM path. Stronger profiles use this whenever adaptive flattening selects such a method. Basic leaves it disabled to stay on the zero-import path, but users may explicitly enable it under the same one-method compact budget.
+- Any successfully flattened Hybrid method treats its encoded dispatcher as the complete structural layer. Frost does not stack exception, opaque-jump, number, conditional-switch, or scattered-predicate rewrites on top of either a direct or IR dispatcher; unflattened methods retain those bounded layers. This reduces transformation work, class growth, and runtime dispatch/predicate cost without lowering the selected method's flattening policy.
+- Explicit SSA likewise treats a successful grouped flattener as the structural layer and does not append a synthetic caught-null region or post-lowering ASM number/stack noise. Unflattened handler methods retain those layers. On the eight-shape corpus this reduced SSA output from `7.55x` to `7.16x` while retaining 11 method failures.
+- A non-compact partial dispatcher that deliberately leaves hot-loop blocks direct receives only a compact reinforcement: at most two argument-derived guarded gotos, one conditional-switch rewrite, and one scattered guard. It performs no thread, environment, time, field, helper, or exception work. Compact/basic dispatchers remain dispatcher-only under their stricter size budget. This prevents decompilers from simplifying a constant-time wrapper back to baseline structure without restoring the former repeated hot-path layers.
+- `compact-flattening` lets a lite/compact policy use the same dispatcher machinery under a strict class budget. `max-flattened-methods-per-class` caps successful applications; candidates without hot loops are ranked first, and failed/unsupported candidates do not consume the budget. The basic profile protects at most one directly flattenable method per class with one lookup dispatcher and no fake states or block clones. Its `compact-state-codec` stores one encoded state instead of rewriting three codec locals on every edge, while `compact-live-state-alias` uses a real integer argument bit to choose a second encoded key that routes to the same entry case. The alias adds no fake body and blocks constant initial-state propagation while keeping the compact output smaller than the former per-transition codec. A compactly flattened method treats that dispatcher as its complete structural layer instead of accumulating the ordinary lite rewrites. Enabling `hybrid-ir-stack-normalization` extends the same budget to stack-phi methods through one grouped IR transaction.
+- `scattered-predicates` and `conditional-switch-rate` enable bounded structural guards independently of heavy mode. `max-predicates-per-method`, `predicate-cost-budget`, `max-conditional-switches-per-method`, and the method output limit cap their growth. Outside its single compactly flattened method, the basic profile uses at most two scattered predicates and two conditional-switch rewrites per method; it adds no exception ranges, fields, or helper methods.
+- `flow-obfuscation.predicate-families` accepts `arithmetic`, `bitwise`, `reversible`, `modular`, `lookup-table`, `stateful`, `argument-derived`, and `interprocedural`. The interprocedural family crosses a synthetic-helper boundary with one of several per-class keyed bijective hashes and emits the exact modular inverse at the caller, so its invariant is live but not the textbook `(x ^ k) ^ k ^ x` zero pattern. Lightweight families receive higher selection weight, while the per-method cost budget limits table and helper-based variants.
+- `interprocedural-seed-threading` adds a hidden trailing integer seed to a bounded sample of closed-world private static methods and rewrites every direct caller in one transaction. Each edge rotates and keys a live caller value; flow predicates preferentially consume the threaded parameter. `seed-threading-rate`, `min-seeded-methods-per-class`, `max-seeded-methods-per-class`, and `seed-source-preference` control coverage without adding fields, generated helpers, allocation, or exception flow. The minimum is applied only to eligible methods with safe direct callers, so a low sampling rate cannot randomly leave a qualifying class unprotected. Frost rejects public/overridable/native/synthetic/varargs/annotated/Kotlin methods, anything marked preserved by the authoritative reflection/JNI/API mapping analysis, reflection-like string references, method handles, invokedynamic references, method-type constants, descriptor collisions, excluded callers, and legacy `jsr`/`ret` before changing anything.
 - Predicate inputs prefer existing primitive/reference arguments or `this`, optionally route them through randomized locals, and fall back to unique per-class material. Each class receives unique keys, optional volatile state, an optional lookup table, and an optional synthetic interprocedural helper.
 - `predicate-sources` accepts `volatile`, `thread`, `environment`, and `time`. A source is read once and cancelled with `x ^ x` or `x - x`; it is camouflage only and can never decide correctness. Real race-dependent outcomes are intentionally not generated.
 - Hot-loop detection is based on backward CFG edges. Heavy predicates and runtime camouflage are suppressed in those ranges unless `heavy-predicates-in-loops` is enabled.
-- `dispatcher-styles` accepts `lookup`, `table`, `computed`, `nested`, and `split`. Every transition stores state through reversible per-transition XOR/add codecs, with `state-reencode-rate` controlling how often fresh codec material is selected.
+- `dispatcher-styles` accepts `lookup`, `table`, `computed`, `nested`, and `split`. Non-compact transitions store state through reversible per-transition XOR/add codecs, with `state-reencode-rate` controlling how often fresh codec material is selected. `compact-state-codec` instead fixes randomized method keys and stores only the encoded state, avoiding two key-local writes on every compact edge.
 - Partial flattening protects branch-heavy non-hot regions while leaving excluded loop blocks direct. The adaptive planner also considers CFG complexity, block limits, a flattening cost budget, and output size.
-- Fake states and cloned decoy blocks are structurally reachable to the verifier but never selected by legitimate encoded transitions. Decoy cloning is restricted to empty-stack, exception-free straight-line blocks.
+- Hybrid fake states and cloned decoy blocks are structurally reachable to the verifier but never selected by legitimate encoded transitions. The SSA backend instead makes a bounded subset of alias states runtime-selectable from live integer parameters and routes both aliases to the same semantic target. Decoy cloning remains restricted to empty-stack, exception-free straight-line blocks.
 - Control-flow flattening requires empty operand stacks at dispatcher case boundaries. ASM frame analysis verifies this and initializes compatible non-argument locals before dispatch. Constructors, handler-bearing methods, legacy `jsr`/`ret`, incompatible reused local slots, and excessive growth remain unchanged.
 - `license-guard` runs before normal obfuscation, then later rename/string/flow passes can harden the injected verifier. It supports direct expiry/not-before rules, HWID hashes, current-machine binding, optional RSA/HMAC signed license tokens, feature checks, and clock rollback state.
 - For Bukkit/Paper plugins, `license-guard.coverage: entrypoints` injects into `onLoad`/`onEnable` and class initialization when those methods/classes exist, without depending on the Bukkit API at build time.
@@ -429,7 +459,7 @@ Frostfuscator scans `plugins/` by default and also scans directories listed in `
 - `resource-splitting.remove-originals` requires resource reads to go through the injected `SplitResourceLoader`.
 - `dead-code-elimination` intentionally removes only private members, but reflection by string name is not statically visible; use transformer exclusions or leave the pass disabled for reflection-heavy code.
 - `decompiler-zip-ties.generic-depth` is capped at 512 to keep generated class metadata bounded. The GUI exposes the same cap.
-- `anti-debug` should be tested carefully because it changes runtime startup behavior.
+- `anti-debug` caches its JVM argument, class, stack, timing, and optional process probes in a generated volatile state, so expensive checks run only on the first guarded call. `coverage: entrypoints` guards recognized `main`, agent, Bukkit/Paper, and Fabric lifecycle methods instead of every application method. Production profiles use `failure-action: warn` and keep process enumeration disabled, so detection cannot throw into, terminate, or inspect unrelated game/launcher processes; `check-processes`, `all-methods`, and `throw` are explicit opt-ins.
 - `anti-attach.require-disable-attach` expects production launch scripts to include `-XX:+DisableAttachMechanism`. `require-dynamic-agent-disabled` expects `-XX:-EnableDynamicAgentLoading` on JVMs that support it.
 - `anti-attach.runtime-class`, `anti-attach.runtime-method`, `runtime-self-checksum.runtime-class`, and `runtime-self-checksum.runtime-method` can pin helper names for reproducible tests. Leave them blank for randomized relocated helpers.
 - `runtime-self-checksum` hashes emitted `.class` resource bytes. It is best for normal raw class entries and should not be combined with classloader encryption for classes whose raw `.class` entries are removed.
@@ -438,7 +468,7 @@ Frostfuscator scans `plugins/` by default and also scans directories listed in `
 - `classloader-encryption` runs after remapping and native protection. Standalone jars get a bootstrap main class and encrypted classes are removed from the raw JAR. Bukkit/Paper plugin jars keep the plugin main class and its startup signature dependencies loadable, and only encrypt same-package classes that can be defined safely from the plugin main lookup.
 - `classloader-encryption` accepts both camelCase and kebab-case aliases for common options, including `resourcePath`/`resource-path`, `failOnError`/`fail-on-error`, and `compressClasses`/`compress-classes`.
 - `virtualization` skips methods with exception handlers, invokedynamic, synchronized bytecode, oversized local/stack usage, and loader/runtime classes. Raise `max-locals` and `max-stack` only after testing the protected output with your target API.
-- `anti-debug.check-processes` is intentionally opt-in because it exits when common reverse-engineering tools are running.
+- `anti-debug.check-processes` is intentionally opt-in because enumerating processes has compatibility and privacy costs. Under the default `warn` response it cannot terminate the application.
 - `anti-debug.shared-helper` keeps heavy debug checks in one generated helper class to reduce per-class decompiler bloat.
 - `fake-classes.placement` supports `package-mode`, `existing`, `specific`, and `none`.
 - `chinese-mode.package-mode` supports `random`, `global`, `existing`, and `none`; `global` uses `package-prefix`, while `random` creates fresh Chinese package paths.

@@ -13,9 +13,12 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.lang.reflect.Method;
@@ -89,6 +92,78 @@ class PhaseFiveSsaPassTest {
         Class<?> loaded = load(Map.of(owner, node), owner);
         assertEquals((8 + 3) * (8 - 3), loaded.getMethod("compute", int.class, int.class)
                 .invoke(null, 8, 3));
+    }
+
+    @Test
+    void lowersRegisterCopiesWithoutBreakingDupBasedOpaqueGuards() throws Exception {
+        String owner = "fixture/PhaseFiveOpaqueGuard";
+        ClassNode node = owner(owner);
+        MethodNode source = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "guard", "(I)I", null, null);
+        LabelNode safe = new LabelNode();
+        source.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        source.instructions.add(new InsnNode(Opcodes.DUP));
+        source.instructions.add(new InsnNode(Opcodes.ISUB));
+        source.instructions.add(new JumpInsnNode(Opcodes.IFEQ, safe));
+        source.instructions.add(new TypeInsnNode(Opcodes.NEW, "java/lang/RuntimeException"));
+        source.instructions.add(new InsnNode(Opcodes.DUP));
+        source.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,
+                "java/lang/RuntimeException", "<init>", "()V", false));
+        source.instructions.add(new InsnNode(Opcodes.ATHROW));
+        source.instructions.add(safe);
+        source.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        source.instructions.add(new InsnNode(Opcodes.IRETURN));
+        source.maxLocals = 1;
+        source.maxStack = 2;
+        node.methods.add(source);
+
+        IrMethodPassAdapter.Result result = new IrMethodPassAdapter().run(owner, source,
+                new SsaCopyWeavingPass("test.phase5.opaque-copy", 100, 8), 191L);
+
+        assertTrue(result.changed(), result.message());
+        node.methods.set(0, result.output().orElseThrow());
+        Class<?> loaded = load(Map.of(owner, node), owner);
+        Method guard = loaded.getMethod("guard", int.class);
+        for (int value : new int[]{Integer.MIN_VALUE, -17, -1, 0, 1, 29, Integer.MAX_VALUE}) {
+            assertEquals(value, guard.invoke(null, value));
+        }
+    }
+
+    @Test
+    void lowersRegisterCopiesAcrossAStackCarryingOpaqueGuard() throws Exception {
+        String owner = "fixture/PhaseFiveStackGuard";
+        ClassNode node = owner(owner);
+        MethodNode source = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "guard", "(I)I", null, null);
+        LabelNode safe = new LabelNode();
+        source.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        source.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        source.instructions.add(new InsnNode(Opcodes.DUP));
+        source.instructions.add(new InsnNode(Opcodes.ISUB));
+        source.instructions.add(new JumpInsnNode(Opcodes.IFEQ, safe));
+        source.instructions.add(new TypeInsnNode(Opcodes.NEW, "java/lang/RuntimeException"));
+        source.instructions.add(new InsnNode(Opcodes.DUP));
+        source.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,
+                "java/lang/RuntimeException", "<init>", "()V", false));
+        source.instructions.add(new InsnNode(Opcodes.ATHROW));
+        source.instructions.add(safe);
+        source.instructions.add(new InsnNode(Opcodes.ICONST_1));
+        source.instructions.add(new InsnNode(Opcodes.IADD));
+        source.instructions.add(new InsnNode(Opcodes.IRETURN));
+        source.maxLocals = 1;
+        source.maxStack = 3;
+        node.methods.add(source);
+
+        IrMethodPassAdapter.Result result = new IrMethodPassAdapter().run(owner, source,
+                new SsaCopyWeavingPass("test.phase5.stack-guard-copy", 100, 8), 211L);
+
+        assertTrue(result.changed(), result.message());
+        node.methods.set(0, result.output().orElseThrow());
+        Class<?> loaded = load(Map.of(owner, node), owner);
+        Method guard = loaded.getMethod("guard", int.class);
+        for (int value : new int[]{Integer.MIN_VALUE, -17, -1, 0, 1, 29, Integer.MAX_VALUE}) {
+            assertEquals(value + 1, guard.invoke(null, value));
+        }
     }
 
     @Test

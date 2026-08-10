@@ -96,6 +96,7 @@ public final class CondyIndirectionTransformer extends Transformer {
         boolean varHandles = booleanOption(config, "var-handles", true);
         Carrier carrier = carrier(pool);
         Counts counts = new Counts();
+        IrMethodPassAdapter adapter = new IrMethodPassAdapter();
 
         pool.forEachClass(classNode -> {
             if (!shouldProcess(classNode.name, config, pool.getGlobalExclusions(), pool.getGlobalInclusions())
@@ -144,7 +145,7 @@ public final class CondyIndirectionTransformer extends Transformer {
                     }
                 }
                 if (!irConstants.isEmpty() || !irMembers.isEmpty()) {
-                    var result = new IrMethodPassAdapter().run(classNode.name, method,
+                    var result = adapter.run(classNode.name, method,
                             new ConstantDynamicIndirectionPass(irConstants, irMembers), RANDOM.nextLong());
                     if (result.changed()) {
                         MethodNode output = result.output().orElseThrow();

@@ -17,7 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.SplittableRandom;
 
-/** Phase 3.2: guards real conditional def-use chains with a data-derived opaque invariant. */
+/** Phase 3.2: guards real conditional def-use chains with live equivalent-path aliases. */
 public final class SsaFlowConditionPass implements MethodPass {
     private final int probability;
     private final int maximum;
@@ -36,14 +36,16 @@ public final class SsaFlowConditionPass implements MethodPass {
         if (probability == 0 || maximum == 0) return PassResult.unchanged();
         SplittableRandom random = context.randomFor(id());
         var constants = context.analyses().get(method, StandardAnalyses.SCCP);
+        var dominators = context.analyses().get(method, StandardAnalyses.DOMINATORS);
         List<Plan> plans = new ArrayList<>();
         for (BasicBlock block : List.copyOf(method.blocks())) {
             if (plans.size() >= maximum) break;
             IrInstruction terminator = block.terminator().orElse(null);
             if (terminator == null || !terminator.operation().code().equals(CoreOps.CONDITIONAL_BRANCH)
                     || random.nextInt(100) >= probability
+                    || !block.exceptionalSuccessors().isEmpty()
                     || block.normalSuccessors().stream().anyMatch(edge -> !edge.values().isEmpty())) continue;
-            List<Value> values = SsaFlowSupport.availableIntValues(method, block, terminator,
+            List<Value> values = SsaFlowSupport.availableIntValues(method, block, terminator, dominators,
                     value -> constants.fact(value) instanceof ConstantFact.Overdefined);
             if (values.isEmpty()) continue;
             plans.add(new Plan(block, terminator, values.get(random.nextInt(values.size()))));
@@ -51,10 +53,10 @@ public final class SsaFlowConditionPass implements MethodPass {
         if (plans.isEmpty()) return PassResult.unchanged();
         long inserted = 0;
         for (Plan plan : plans) {
-            Value predicate = SsaFlowSupport.insertEvenProductPredicate(method, plan.block(), plan.terminator(),
-                    plan.source(), key ^ (int) inserted * 0x85ebca6b, "arithmetic");
-            SsaFlowSupport.guardTerminator(method, plan.block(), predicate,
-                    "condition$" + plan.block().name(), true);
+            Value selector = SsaFlowSupport.insertLiveSelector(method, plan.block(), plan.terminator(),
+                    plan.source(), key ^ (int) inserted * 0x85ebca6b, "reversible");
+            SsaFlowSupport.guardAliasedTerminator(method, plan.block(), selector,
+                    "condition$" + plan.block().name());
             inserted++;
         }
         return new PassResult(true, PreservedAnalyses.none(), List.of(), Map.of("guards", inserted));

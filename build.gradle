@@ -30,6 +30,15 @@ subprojects {
 
         tasks.withType(Test).configureEach {
             useJUnitPlatform()
+            ['frost.runBenchmarks', 'frost.runDecompilerAudits', 'frost.runProfilePipelineAudit',
+             'frost.profilePipelineProfiles', 'frost.profilePipelineDisabledTransformers',
+             'frost.comparisonJars', 'frost.auditTargets', 'frost.runtimeWarmupRounds',
+             'frost.runtimeMeasuredRounds', 'frost.runtimeTrials'].each { propertyName ->
+                def configured = System.getProperty(propertyName)
+                if (configured != null) {
+                    systemProperty propertyName, configured
+                }
+            }
         }
 
         // Production packaging must not execute verification implicitly. Tests remain

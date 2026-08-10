@@ -45,18 +45,29 @@ public final class IrMethodPassAdapter {
     }
 
     public Result run(String owner, MethodNode source, MethodPass pass, long seed) {
+        return runPipeline(owner, source, List.of(pass), seed);
+    }
+
+    /**
+     * Runs multiple IR passes in one transactional import/lowering session. This is the preferred
+     * entry point for related transformations because bytecode frame analysis, SSA construction,
+     * lowering, and ASM verification are each paid only once.
+     */
+    public Result runPipeline(String owner, MethodNode source, List<? extends MethodPass> passes, long seed) {
         GLOBAL_EXECUTION_SLOTS.acquireUninterruptibly();
         try {
-            return runExclusive(owner, source, pass, seed);
+            return runExclusive(owner, source, passes, seed);
         } finally {
             GLOBAL_EXECUTION_SLOTS.release();
         }
     }
 
-    private Result runExclusive(String owner, MethodNode source, MethodPass pass, long seed) {
+    private Result runExclusive(String owner, MethodNode source, List<? extends MethodPass> passes, long seed) {
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(source, "source");
-        Objects.requireNonNull(pass, "pass");
+        Objects.requireNonNull(passes, "passes");
+        if (passes.isEmpty()) throw new IllegalArgumentException("IR pass pipeline must not be empty");
+        passes.forEach(pass -> Objects.requireNonNull(pass, "pass"));
 
         String inputBudgetFailure = inputBudgetFailure(source);
         if (!inputBudgetFailure.isEmpty()) {
@@ -64,6 +75,7 @@ public final class IrMethodPassAdapter {
         }
 
         final dev.frost.ir.bytecode.BytecodeImportResult imported;
+        long importStarted = System.nanoTime();
         try {
             imported = new BytecodeSsaImporter(irContext).importMethod(owner, prepareForAnalysis(source));
         } catch (RuntimeException exception) {
@@ -77,17 +89,25 @@ public final class IrMethodPassAdapter {
                     "Method does not have complete, mutation-lowerable typed SSA");
         }
 
+        long importNanos = Math.max(0, System.nanoTime() - importStarted);
         PassManager.PipelineResult pipeline;
+        long passesStarted = System.nanoTime();
         try {
-            pipeline = new PassManager().add(pass).run(imported.method(),
+            PassManager manager = new PassManager();
+            passes.forEach(manager::add);
+            pipeline = manager.validateAfterEachPass(false).run(imported.method(),
                     new PassContext(new AnalysisManager(), seed));
         } catch (RuntimeException exception) {
             return new Result(Status.PASS_FAILED, null, Map.of(), diagnostics,
                     exception.getClass().getSimpleName() + ": " + safeMessage(exception));
         }
         diagnostics.addAll(pipeline.diagnostics());
-        Map<String, Long> metrics = new LinkedHashMap<>(
-                pipeline.metrics().getOrDefault(pass.id(), Map.of()));
+        long passNanos = Math.max(0, System.nanoTime() - passesStarted);
+        Map<String, Long> metrics = new LinkedHashMap<>();
+        pipeline.metrics().values().forEach(passMetrics ->
+                passMetrics.forEach((name, value) -> metrics.merge(name, value, Long::sum)));
+        metrics.put("irImportNanos", importNanos);
+        metrics.put("irPassNanos", passNanos);
         if (!pipeline.changed()) {
             return new Result(Status.UNCHANGED, null, metrics, diagnostics, "");
         }
@@ -97,12 +117,14 @@ public final class IrMethodPassAdapter {
         }
 
         final dev.frost.ir.bytecode.BytecodeLoweringResult lowered;
+        long loweringStarted = System.nanoTime();
         try {
             lowered = new BytecodeMethodLowerer().lower(imported.method(), imported);
         } catch (RuntimeException exception) {
             return new Result(Status.LOWERING_FAILED, null, metrics, diagnostics,
                     exception.getClass().getSimpleName() + ": " + safeMessage(exception));
         }
+        metrics.put("irLoweringNanos", Math.max(0, System.nanoTime() - loweringStarted));
         diagnostics.addAll(lowered.diagnostics());
         if (!lowered.succeeded()) {
             return new Result(Status.LOWERING_FAILED, null, metrics, diagnostics,

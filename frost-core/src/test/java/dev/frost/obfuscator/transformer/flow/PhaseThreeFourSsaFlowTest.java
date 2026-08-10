@@ -30,9 +30,14 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.BasicValue;
@@ -51,8 +56,8 @@ class PhaseThreeFourSsaFlowTest {
         var imported = new BytecodeSsaImporter(IrContext.standard()).importMethod(owner, diamond());
         Value parameter = imported.method().parameters().getFirst().value();
         var result = new PassManager().add(new SsaOpaquePredicatePass(
-                        true, false, 100, 1, 0x31415926,
-                        "arithmetic", "", 0))
+                         true, false, 100, 1, 0x31415926,
+                        "arithmetic", "thread,environment,time", 100))
                 .run(imported.method(), new PassContext(new AnalysisManager(), 100L));
 
         assertTrue(result.changed());
@@ -64,11 +69,27 @@ class PhaseThreeFourSsaFlowTest {
         Value predicate = guard.terminator().orElseThrow().operands().getFirst();
         assertTrue(dependsOn(predicate, parameter,
                 Collections.newSetFromMap(new IdentityHashMap<>())),
-                "the opaque invariant must depend on real method data");
+                "the equivalent-path selector must depend on real method data");
+        List<Value> runtimeResults = imported.method().blocks().stream()
+                .flatMap(block -> block.instructions().stream())
+                .filter(instruction -> instruction.operation().code().equals(dev.frost.ir.model.CoreOps.INVOKE))
+                .flatMap(instruction -> instruction.results().stream())
+                .toList();
+        assertTrue(runtimeResults.stream().anyMatch(value -> dependsOn(predicate, value,
+                        Collections.newSetFromMap(new IdentityHashMap<>()))),
+                "Runtime camouflage values must participate in the live selector instead of being unused calls");
+        var alias = guard.normalSuccessors().stream()
+                .filter(edge -> edge.label().equals("opaque-false"))
+                .findFirst().orElseThrow().target();
+        assertFalse(alias.normalSuccessors().isEmpty(),
+                "The alternate path must mirror live control flow instead of terminating dead");
+        assertFalse(imported.method().blocks().stream().flatMap(block -> block.instructions().stream())
+                .anyMatch(instruction -> instruction.operation().code().equals(dev.frost.ir.model.CoreOps.UNREACHABLE)));
 
         MethodNode lowered = new BytecodeMethodLowerer().lower(imported.method(), imported)
                 .output().orElseThrow();
         verify(owner, lowered);
+        assertFalse(hasOpcode(lowered, Opcodes.ATHROW));
         assertSemantics(owner, lowered);
 
         var disabled = new BytecodeSsaImporter(IrContext.standard()).importMethod(owner, diamond());
@@ -87,6 +108,23 @@ class PhaseThreeFourSsaFlowTest {
         verify(owner, guarded);
         assertTrue(hasOpcode(guarded, Opcodes.IMUL) && hasOpcode(guarded, Opcodes.IAND));
         assertSemantics(owner, guarded);
+    }
+
+    @Test
+    void opaqueGuardsPreserveAnOriginalCaughtThrow() throws Exception {
+        String owner = "fixture/CaughtThrowOpaque";
+        var result = new IrMethodPassAdapter().run(owner, caughtThrow(),
+                new SsaOpaquePredicatePass(true, true, 100, 32, 0x31415926,
+                        "arithmetic", "", 0), 0x51acca11L);
+        MethodNode protectedMethod = changed(result);
+
+        verify(owner, protectedMethod);
+        assertTrue(protectedMethod.tryCatchBlocks != null && !protectedMethod.tryCatchBlocks.isEmpty());
+        Class<?> loaded = load(owner, protectedMethod);
+        Method compute = loaded.getMethod("compute", int.class);
+        assertEquals(1, compute.invoke(null, 0));
+        assertEquals(2, compute.invoke(null, 1),
+                "A guard must never move ATHROW outside its original exception region");
     }
 
     @Test
@@ -110,14 +148,46 @@ class PhaseThreeFourSsaFlowTest {
     }
 
     @Test
+    void switchSelectorsUseACollisionFreeMultiOperationCodec() throws Exception {
+        String owner = "fixture/HashedSwitchPhaseFour";
+        var result = new IrMethodPassAdapter().run(owner, switchMethod(),
+                new SsaFlowSwitchPass(100, 1), 0x5eedL);
+        MethodNode protectedMethod = changed(result);
+
+        verify(owner, protectedMethod);
+        assertEquals(1, result.metric("hashedSwitches"));
+        assertTrue(hasOpcode(protectedMethod, Opcodes.IMUL));
+        assertTrue(hasOpcode(protectedMethod, Opcodes.ISHL));
+        assertTrue(hasOpcode(protectedMethod, Opcodes.IUSHR));
+        assertTrue(hasOpcode(protectedMethod, Opcodes.IOR));
+        assertSwitchSemantics(owner, protectedMethod);
+    }
+
+    @Test
     void flatteningCarriesEdgePhiPayloadsThroughTheDispatcher() throws Exception {
         String owner = "fixture/FlattenedPhaseFour";
         IrMethodPassAdapter adapter = new IrMethodPassAdapter();
-        MethodNode flattened = changed(adapter.run(owner, diamond(),
-                new SsaFlowFlatteningPass(3, 64, 0, 3), 4242));
+        var result = adapter.run(owner, diamond(), new SsaFlowFlatteningPass(3, 64, 0, 3), 4242);
+        MethodNode flattened = changed(result);
 
         verify(owner, flattened);
         assertTrue(hasOpcode(flattened, Opcodes.LOOKUPSWITCH));
+        assertTrue(countOpcode(flattened, Opcodes.LOOKUPSWITCH) >= 3,
+                "Two dispatcher groups should lower as one root switch plus grouped state switches");
+        for (AbstractInsnNode instruction : flattened.instructions) {
+            if (instruction instanceof LookupSwitchInsnNode lookup) {
+                assertFalse(lookup.keys.isEmpty(),
+                        "Default-only IR buckets must lower as branches, never empty LOOKUPSWITCH instructions");
+            }
+        }
+        assertTrue(hasOpcode(flattened, Opcodes.ISUB) && hasOpcode(flattened, Opcodes.IXOR),
+                "Dispatcher state should be encoded instead of switched as plaintext constants");
+        assertTrue(hasOpcode(flattened, Opcodes.IAND) && hasOpcode(flattened, Opcodes.IMUL),
+                "Configured fake states should be selected from live method data");
+        assertEquals(3, result.metric("liveFakeStates"));
+        assertEquals(2, result.metric("dispatcherGroups"));
+        assertFalse(hasOpcode(flattened, Opcodes.ATHROW),
+                "Flattening aliases should rejoin live flow instead of lowering UNREACHABLE traps");
         assertSemantics(owner, flattened);
     }
 
@@ -177,7 +247,91 @@ class PhaseThreeFourSsaFlowTest {
         return method;
     }
 
+    private MethodNode switchMethod() {
+        MethodNode method = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "compute", "(I)I", null, null);
+        LabelNode negative = new LabelNode(new Label());
+        LabelNode zero = new LabelNode(new Label());
+        LabelNode seven = new LabelNode(new Label());
+        LabelNode fallback = new LabelNode(new Label());
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        method.instructions.add(new LookupSwitchInsnNode(fallback,
+                new int[]{-3, 0, 7}, new LabelNode[]{negative, zero, seven}));
+        method.instructions.add(negative);
+        method.instructions.add(new IntInsnNode(Opcodes.BIPUSH, 11));
+        method.instructions.add(new InsnNode(Opcodes.IRETURN));
+        method.instructions.add(zero);
+        method.instructions.add(new InsnNode(Opcodes.ICONST_5));
+        method.instructions.add(new InsnNode(Opcodes.IRETURN));
+        method.instructions.add(seven);
+        method.instructions.add(new IntInsnNode(Opcodes.BIPUSH, 21));
+        method.instructions.add(new InsnNode(Opcodes.IRETURN));
+        method.instructions.add(fallback);
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        method.instructions.add(new IntInsnNode(Opcodes.BIPUSH, 9));
+        method.instructions.add(new InsnNode(Opcodes.IXOR));
+        method.instructions.add(new InsnNode(Opcodes.IRETURN));
+        method.maxLocals = 1;
+        method.maxStack = 2;
+        return method;
+    }
+
+    private MethodNode caughtThrow() {
+        MethodNode method = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "compute", "(I)I", null, null);
+        LabelNode start = new LabelNode(new Label());
+        LabelNode noThrow = new LabelNode(new Label());
+        LabelNode end = new LabelNode(new Label());
+        LabelNode handler = new LabelNode(new Label());
+        method.instructions.add(start);
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        method.instructions.add(new JumpInsnNode(Opcodes.IFEQ, noThrow));
+        method.instructions.add(new TypeInsnNode(Opcodes.NEW, "java/lang/IllegalArgumentException"));
+        method.instructions.add(new InsnNode(Opcodes.DUP));
+        method.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL,
+                "java/lang/IllegalArgumentException", "<init>", "()V", false));
+        method.instructions.add(new InsnNode(Opcodes.ATHROW));
+        method.instructions.add(noThrow);
+        method.instructions.add(new InsnNode(Opcodes.ICONST_1));
+        method.instructions.add(new InsnNode(Opcodes.IRETURN));
+        method.instructions.add(end);
+        method.instructions.add(handler);
+        method.instructions.add(new InsnNode(Opcodes.POP));
+        method.instructions.add(new InsnNode(Opcodes.ICONST_2));
+        method.instructions.add(new InsnNode(Opcodes.IRETURN));
+        method.tryCatchBlocks.add(new TryCatchBlockNode(
+                start, end, handler, "java/lang/IllegalArgumentException"));
+        method.maxLocals = 1;
+        method.maxStack = 2;
+        return method;
+    }
+
     private void assertSemantics(String owner, MethodNode method) throws Exception {
+        Class<?> loaded = load(owner, method);
+        Method compute = loaded.getMethod("compute", int.class);
+        for (int value = -50; value <= 50; value++) {
+            int expected = value < 0 ? -value : (value & 1) == 0 ? value + 2 : value * 3;
+            assertEquals(expected, compute.invoke(null, value), "value=" + value);
+        }
+    }
+
+    private Class<?> load(String owner, MethodNode method) {
+        ClassNode node = new ClassNode(Opcodes.ASM9);
+        node.version = Opcodes.V17;
+        node.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER;
+        node.name = owner;
+        node.superName = "java/lang/Object";
+        node.methods.add(method);
+        ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        node.accept(writer);
+        byte[] bytes = writer.toByteArray();
+        Class<?> loaded = new ClassLoader(getClass().getClassLoader()) {
+            Class<?> define() { return defineClass(owner.replace('/', '.'), bytes, 0, bytes.length); }
+        }.define();
+        return loaded;
+    }
+
+    private void assertSwitchSemantics(String owner, MethodNode method) throws Exception {
         ClassNode node = new ClassNode(Opcodes.ASM9);
         node.version = Opcodes.V17;
         node.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER;
@@ -191,8 +345,13 @@ class PhaseThreeFourSsaFlowTest {
             Class<?> define() { return defineClass(owner.replace('/', '.'), bytes, 0, bytes.length); }
         }.define();
         Method compute = loaded.getMethod("compute", int.class);
-        for (int value = -50; value <= 50; value++) {
-            int expected = value < 0 ? -value : (value & 1) == 0 ? value + 2 : value * 3;
+        for (int value = -20; value <= 20; value++) {
+            int expected = switch (value) {
+                case -3 -> 11;
+                case 0 -> 5;
+                case 7 -> 21;
+                default -> value ^ 9;
+            };
             assertEquals(expected, compute.invoke(null, value), "value=" + value);
         }
     }
@@ -206,6 +365,14 @@ class PhaseThreeFourSsaFlowTest {
             if (instruction.getOpcode() == opcode) return true;
         }
         return false;
+    }
+
+    private int countOpcode(MethodNode method, int opcode) {
+        int count = 0;
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction.getOpcode() == opcode) count++;
+        }
+        return count;
     }
 
     private boolean dependsOn(Value value, Value target, Set<Value> seen) {

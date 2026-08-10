@@ -1,7 +1,6 @@
 package dev.frost.obfuscator.transformer.flow.ssa;
 
 import dev.frost.ir.analysis.DominatorTree;
-import dev.frost.ir.analysis.EdgePolicy;
 import dev.frost.ir.model.BasicBlock;
 import dev.frost.ir.model.ControlEdge;
 import dev.frost.ir.model.CoreOps;
@@ -32,8 +31,7 @@ final class SsaFlowSupport {
     private SsaFlowSupport() {}
 
     static List<Value> availableIntValues(IrMethod method, BasicBlock block, IrInstruction anchor,
-                                          Predicate<Value> runtimeValue) {
-        DominatorTree dominators = DominatorTree.compute(method, EdgePolicy.NORMAL_AND_EXCEPTIONAL);
+                                          DominatorTree dominators, Predicate<Value> runtimeValue) {
         LinkedHashSet<Value> values = new LinkedHashSet<>();
         anchor.operands().stream().filter(SsaFlowSupport::isRealInt).filter(runtimeValue).forEach(values::add);
 
@@ -111,10 +109,61 @@ final class SsaFlowSupport {
         return zero.result();
     }
 
+    /** Creates a non-constant selector from live method data for an equivalent-path guard. */
+    static Value insertLiveSelector(IrMethod method, BasicBlock block, IrInstruction anchor,
+                                    Value source, int key, String family) {
+        int index = block.instructions().indexOf(anchor);
+        if (index < 0) throw new IllegalArgumentException("Selector anchor is not in its block");
+        int material = key == 0 ? 0x6d2b79f5 : key;
+        String normalized = family == null ? "arithmetic" : family.toLowerCase();
+        if (normalized.equals("bitwise")) {
+            IrInstruction constant = constant(method, material, PrimitiveType.INT);
+            IrInstruction selector = instruction(method, CoreOps.XOR,
+                    List.of(source, constant.result()), PrimitiveType.INT, Map.of());
+            block.insert(index++, constant);
+            block.insert(index, selector);
+            return selector.result();
+        }
+        if (normalized.equals("reversible")) {
+            int odd = material | 1;
+            IrInstruction multiplier = constant(method, odd, PrimitiveType.INT);
+            IrInstruction product = instruction(method, CoreOps.MUL,
+                    List.of(source, multiplier.result()), PrimitiveType.INT, Map.of());
+            IrInstruction constant = constant(method, Integer.rotateLeft(material, 13), PrimitiveType.INT);
+            IrInstruction selector = instruction(method, CoreOps.ADD,
+                    List.of(product.result(), constant.result()), PrimitiveType.INT, Map.of());
+            block.insert(index++, multiplier);
+            block.insert(index++, product);
+            block.insert(index++, constant);
+            block.insert(index, selector);
+            return selector.result();
+        }
+        IrInstruction constant = constant(method, material, PrimitiveType.INT);
+        IrInstruction selector = instruction(method, CoreOps.ADD,
+                List.of(source, constant.result()), PrimitiveType.INT, Map.of());
+        block.insert(index++, constant);
+        block.insert(index, selector);
+        return selector.result();
+    }
+
+    static Value mixLiveSelector(IrMethod method, BasicBlock block, IrInstruction anchor,
+                                 Value selector, Value runtimeValue) {
+        int index = block.instructions().indexOf(anchor);
+        if (index < 0) throw new IllegalArgumentException("Selector anchor is not in its block");
+        IrInstruction mixed = instruction(method, CoreOps.XOR,
+                List.of(selector, runtimeValue), PrimitiveType.INT, Map.of());
+        block.insert(index, mixed);
+        return mixed.result();
+    }
+
     static GuardRewrite guardTerminator(IrMethod method, BasicBlock block, Value zeroPredicate,
                                         String namePrefix, boolean terminateFalsePath) {
         IrInstruction terminator = block.terminator()
                 .orElseThrow(() -> new IllegalArgumentException("Guard source has no terminator"));
+        if (!block.exceptionalSuccessors().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Guard source has protected throwing control flow");
+        }
         List<EdgeSnapshot> normalEdges = snapshots(block.normalSuccessors());
         if (normalEdges.stream().anyMatch(snapshot -> !snapshot.edge().values().isEmpty())) {
             throw new IllegalStateException("Normal edge values are not supported by the flow guard rewrite");
@@ -144,8 +193,32 @@ final class SsaFlowSupport {
         return new GuardRewrite(continuation, falsePath, liveEdge, falseEdge);
     }
 
-    static void emitRuntimeCamouflage(IrMethod method, BasicBlock block, IrInstruction anchor,
-                                      String configuredSources) {
+    /**
+     * Guards a terminator with live data and mirrors the original continuation on both outcomes.
+     * Neither path is dead and both preserve the exact original successor/phi semantics.
+     */
+    static GuardRewrite guardAliasedTerminator(IrMethod method, BasicBlock block, Value selector,
+                                               String namePrefix) {
+        GuardRewrite rewrite = guardTerminator(method, block, selector, namePrefix, false);
+        BasicBlock continuation = rewrite.continuation();
+        BasicBlock alias = rewrite.falsePath();
+        IrInstruction continuationTerminator = continuation.terminator().orElseThrow();
+        IrInstruction aliasTerminator = method.createInstruction(continuationTerminator.operation(),
+                continuationTerminator.operands(), List.of());
+        continuationTerminator.metadata().copyPersistentTo(aliasTerminator.metadata());
+        alias.append(aliasTerminator);
+        for (EdgeSnapshot snapshot : snapshots(continuation.normalSuccessors())) {
+            ControlEdge edge = snapshot.edge();
+            ControlEdge mirrored = method.connect(alias, edge.target(), edge.kind(), edge.label(),
+                    edge.catchType().orElse(null), edge.priority());
+            edge.metadata().copyPersistentTo(mirrored.metadata());
+            snapshot.phiInputs().forEach((phi, value) -> phi.putInput(mirrored, value));
+        }
+        return rewrite;
+    }
+
+    static Value emitRuntimeCamouflage(IrMethod method, BasicBlock block, IrInstruction anchor,
+                                       String configuredSources) {
         Set<String> sources = new LinkedHashSet<>();
         if (configuredSources != null) {
             for (String source : configuredSources.toLowerCase().split("[,;\\s]+")) {
@@ -153,6 +226,7 @@ final class SsaFlowSupport {
             }
         }
         int index = block.instructions().indexOf(anchor);
+        Value combined = null;
         if (sources.contains("thread")) {
             IrInstruction current = invoke(method, "java/lang/Thread", "currentThread",
                     "()Ljava/lang/Thread;", "INVOKESTATIC", false, List.of(),
@@ -161,6 +235,10 @@ final class SsaFlowSupport {
                     false, List.of(current.result()), List.of(PrimitiveType.LONG));
             block.insert(index++, current);
             block.insert(index++, id);
+            IrInstruction narrowed = instruction(method, CoreOps.CONVERT, List.of(id.result()),
+                    PrimitiveType.INT, Map.of());
+            block.insert(index++, narrowed);
+            combined = narrowed.result();
         }
         if (sources.contains("environment")) {
             IrInstruction runtime = invoke(method, "java/lang/Runtime", "getRuntime",
@@ -170,11 +248,32 @@ final class SsaFlowSupport {
                     "INVOKEVIRTUAL", false, List.of(runtime.result()), List.of(PrimitiveType.INT));
             block.insert(index++, runtime);
             block.insert(index++, processors);
+            if (combined == null) {
+                combined = processors.result();
+            } else {
+                IrInstruction mixed = instruction(method, CoreOps.XOR,
+                        List.of(combined, processors.result()), PrimitiveType.INT, Map.of());
+                block.insert(index++, mixed);
+                combined = mixed.result();
+            }
         }
         if (sources.contains("time")) {
-            block.insert(index, invoke(method, "java/lang/System", "nanoTime", "()J", "INVOKESTATIC",
-                    false, List.of(), List.of(PrimitiveType.LONG)));
+            IrInstruction time = invoke(method, "java/lang/System", "nanoTime", "()J", "INVOKESTATIC",
+                    false, List.of(), List.of(PrimitiveType.LONG));
+            IrInstruction narrowed = instruction(method, CoreOps.CONVERT, List.of(time.result()),
+                    PrimitiveType.INT, Map.of());
+            block.insert(index++, time);
+            block.insert(index++, narrowed);
+            if (combined == null) {
+                combined = narrowed.result();
+            } else {
+                IrInstruction mixed = instruction(method, CoreOps.XOR,
+                        List.of(combined, narrowed.result()), PrimitiveType.INT, Map.of());
+                block.insert(index, mixed);
+                combined = mixed.result();
+            }
         }
+        return combined;
     }
 
     static Operation conditional(String opcode) {

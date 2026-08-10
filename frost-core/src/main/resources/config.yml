@@ -123,6 +123,10 @@ transformers:
   anti-debug:
     enabled: false
     method-name: "__frost$antiDebug"
+    # Entrypoint guards use a cached one-time probe. "warn" never terminates the application.
+    coverage: "entrypoints"
+    max-guards-per-class: 2
+    failure-action: "warn"
     check-arguments: true
     check-debug-classes: true
     check-stack: true
@@ -428,10 +432,28 @@ transformers:
 
   flow-obfuscation:
     enabled: true
+    # hybrid keeps the layout-sensitive high-strength emitter; ssa is experimental.
+    backend: "hybrid"
+    ssa-shuffle-layout: true
+    ssa-dispatcher-groups: 2
     mode: "heavy"
     exception-guards: true
     stack-noise: true
+    scattered-predicates: true
+    conditional-switch-rate: 50
+    max-conditional-switches-per-method: 32
+    # Closed-world private static calls only; signature and every callsite publish atomically.
+    interprocedural-seed-threading: true
+    seed-threading-rate: 30
+    min-seeded-methods-per-class: 1
+    max-seeded-methods-per-class: 12
+    seed-source-preference: 75
     flatten: true
+    # Lite profiles may opt into a strict per-class dispatcher budget.
+    compact-flattening: false
+    max-flattened-methods-per-class: 0
+    # Pay for typed SSA normalization only when a stack-carrying join blocks hybrid flattening.
+    hybrid-ir-stack-normalization: true
     flatten-probability: 45
     flatten-min-blocks: 3
     flatten-max-blocks: 48
@@ -441,6 +463,8 @@ transformers:
     partial-flattening-rate: 45
     partial-region-rate: 55
     flatten-hot-loops: false
+    compact-state-codec: false
+    compact-live-state-alias: false
     state-reencode-rate: 60
     fake-dispatcher-states: 2
     block-clone-rate: 15
@@ -554,14 +578,16 @@ transformers:
     inclusions: []
 
   flow-condition:
-    enabled: true
+    # Standalone SSA layer; the default hybrid flow backend already provides this protection.
+    enabled: false
     probability: 25
     max-per-method: 16
     exclusions: []
     inclusions: []
 
   flow-exception:
-    enabled: true
+    # Standalone SSA layer; the default hybrid flow backend already provides this protection.
+    enabled: false
     strength: "AGGRESSIVE"
     exclusions: []
     inclusions: []
@@ -572,7 +598,8 @@ transformers:
     inclusions: []
 
   flow-switch:
-    enabled: true
+    # Standalone SSA layer; the default hybrid flow backend already provides this protection.
+    enabled: false
     probability: 75
     exclusions: []
     inclusions: []

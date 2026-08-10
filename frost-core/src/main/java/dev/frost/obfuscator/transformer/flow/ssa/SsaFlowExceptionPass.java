@@ -41,14 +41,16 @@ public final class SsaFlowExceptionPass implements MethodPass {
         if (probability == 0 || maximum == 0) return PassResult.unchanged();
         SplittableRandom random = context.randomFor(id());
         var constants = context.analyses().get(method, StandardAnalyses.SCCP);
+        var dominators = context.analyses().get(method, StandardAnalyses.DOMINATORS);
         List<Plan> plans = new ArrayList<>();
         for (BasicBlock block : List.copyOf(method.blocks())) {
             if (plans.size() >= maximum) break;
             IrInstruction terminator = block.terminator().orElse(null);
             if (terminator == null || random.nextInt(100) >= probability
                     || block.incomingEdges().stream().anyMatch(edge -> edge.kind().isExceptional())
+                    || !block.exceptionalSuccessors().isEmpty()
                     || block.normalSuccessors().stream().anyMatch(edge -> !edge.values().isEmpty())) continue;
-            List<Value> values = SsaFlowSupport.availableIntValues(method, block, terminator,
+            List<Value> values = SsaFlowSupport.availableIntValues(method, block, terminator, dominators,
                     value -> constants.fact(value) instanceof ConstantFact.Overdefined);
             if (!values.isEmpty()) plans.add(new Plan(block, terminator, values.get(random.nextInt(values.size()))));
         }

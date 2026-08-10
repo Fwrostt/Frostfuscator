@@ -9,6 +9,7 @@ import dev.frost.obfuscator.transformer.funsies.TrollStackTracesTransformer;
 import dev.frost.obfuscator.transformer.optimization.AggressiveInliningTransformer;
 import dev.frost.obfuscator.transformer.optimization.DeadCodeEliminationTransformer;
 import dev.frost.obfuscator.transformer.optimization.BytecodeOptimizerTransformer;
+import dev.frost.obfuscator.transformer.encryption.StringSplittingTransformer;
 import dev.frost.obfuscator.transformer.protection.AntiAttachTransformer;
 import dev.frost.obfuscator.transformer.protection.ArchiveExtractionCanaryTransformer;
 import dev.frost.obfuscator.transformer.protection.RuntimeSelfChecksumTransformer;
@@ -36,6 +37,13 @@ import static org.junit.jupiter.api.Assertions.*;
 class NewPassesTest {
     @TempDir
     Path tempDir;
+
+    @Test
+    void bytecodeOptimizerRunsBeforeProtectionGeneratingNormalPasses() {
+        assertTrue(new BytecodeOptimizerTransformer().orderWeight()
+                        < new StringSplittingTransformer().orderWeight(),
+                "The optimizer must consume application bytecode, not generated protection scaffolding");
+    }
 
     @Test
     void inlinesTinyPrivateStaticMethod() throws Exception {
@@ -147,6 +155,67 @@ class NewPassesTest {
             Class<?> define() { return defineClass("example.IrOptimized", bytes, 0, bytes.length); }
         }.define();
         assertEquals(3, type.getMethod("compute").invoke(null));
+    }
+
+    @Test
+    void bytecodeOptimizerPreservesMixedIntLongBitwiseArithmetic() throws Exception {
+        ClassNode node = classNode("example/IrMixedArithmetic");
+        MethodNode mix = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "mix", "(IJ)J", null, null);
+        mix.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        mix.instructions.add(new LdcInsnNode(0x13579BDF));
+        mix.instructions.add(new InsnNode(Opcodes.IADD));
+        mix.instructions.add(new VarInsnNode(Opcodes.ISTORE, 3));
+        mix.instructions.add(new VarInsnNode(Opcodes.ILOAD, 3));
+        mix.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        mix.instructions.add(new InsnNode(Opcodes.ISUB));
+        mix.instructions.add(new VarInsnNode(Opcodes.ISTORE, 4));
+        mix.instructions.add(new VarInsnNode(Opcodes.ILOAD, 3));
+        mix.instructions.add(new VarInsnNode(Opcodes.ILOAD, 4));
+        mix.instructions.add(new InsnNode(Opcodes.IAND));
+        mix.instructions.add(new VarInsnNode(Opcodes.ILOAD, 3));
+        mix.instructions.add(new VarInsnNode(Opcodes.ILOAD, 4));
+        mix.instructions.add(new InsnNode(Opcodes.IOR));
+        mix.instructions.add(new InsnNode(Opcodes.IXOR));
+        mix.instructions.add(new VarInsnNode(Opcodes.ISTORE, 5));
+        mix.instructions.add(new VarInsnNode(Opcodes.LLOAD, 1));
+        mix.instructions.add(new VarInsnNode(Opcodes.ILOAD, 5));
+        mix.instructions.add(new InsnNode(Opcodes.I2L));
+        mix.instructions.add(new InsnNode(Opcodes.LADD));
+        mix.instructions.add(new VarInsnNode(Opcodes.LLOAD, 1));
+        mix.instructions.add(new LdcInsnNode(-1L));
+        mix.instructions.add(new InsnNode(Opcodes.LXOR));
+        mix.instructions.add(new InsnNode(Opcodes.LSUB));
+        mix.instructions.add(new VarInsnNode(Opcodes.LSTORE, 6));
+        mix.instructions.add(new VarInsnNode(Opcodes.LLOAD, 6));
+        mix.instructions.add(new VarInsnNode(Opcodes.LLOAD, 1));
+        mix.instructions.add(new InsnNode(Opcodes.LXOR));
+        mix.instructions.add(new VarInsnNode(Opcodes.LLOAD, 6));
+        mix.instructions.add(new VarInsnNode(Opcodes.LLOAD, 1));
+        mix.instructions.add(new InsnNode(Opcodes.LNEG));
+        mix.instructions.add(new InsnNode(Opcodes.LAND));
+        mix.instructions.add(new InsnNode(Opcodes.LOR));
+        mix.instructions.add(new InsnNode(Opcodes.LRETURN));
+        mix.maxLocals = 8;
+        mix.maxStack = 4;
+        node.methods.add(mix);
+
+        new BytecodeOptimizerTransformer().transform(context(node, new TransformerConfig()));
+
+        var method = load(node).getMethod("mix", int.class, long.class);
+        for (int left : new int[]{Integer.MIN_VALUE, -17, 0, 10, 12, Integer.MAX_VALUE}) {
+            for (long right : new long[]{Long.MIN_VALUE, -3L, 0L, 1L, 2L, 3L, Long.MAX_VALUE}) {
+                assertEquals(expectedMixedArithmetic(left, right), method.invoke(null, left, right));
+            }
+        }
+    }
+
+    private long expectedMixedArithmetic(int left, long right) {
+        int sum = left + 0x13579BDF;
+        int difference = sum - left;
+        int booleanMix = (sum & difference) ^ (sum | difference);
+        long wide = (right + booleanMix) - (~right);
+        return (wide ^ right) | (wide & -right);
     }
 
     @Test

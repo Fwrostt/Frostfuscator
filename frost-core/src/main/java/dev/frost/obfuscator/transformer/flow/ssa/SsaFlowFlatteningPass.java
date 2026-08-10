@@ -34,13 +34,20 @@ public final class SsaFlowFlatteningPass implements MethodPass {
     private final int maximumBlocks;
     private final int maximumExceptionHandlers;
     private final int fakeStates;
+    private final int dispatcherGroups;
 
     public SsaFlowFlatteningPass(int minimumBlocks, int maximumBlocks,
                                 int maximumExceptionHandlers, int fakeStates) {
+        this(minimumBlocks, maximumBlocks, maximumExceptionHandlers, fakeStates, 2);
+    }
+
+    public SsaFlowFlatteningPass(int minimumBlocks, int maximumBlocks,
+                                int maximumExceptionHandlers, int fakeStates, int dispatcherGroups) {
         this.minimumBlocks = Math.max(2, minimumBlocks);
         this.maximumBlocks = Math.max(this.minimumBlocks, maximumBlocks);
         this.maximumExceptionHandlers = Math.max(0, maximumExceptionHandlers);
         this.fakeStates = Math.max(0, fakeStates);
+        this.dispatcherGroups = dispatcherGroups <= 1 ? 1 : dispatcherGroups <= 2 ? 2 : 4;
     }
 
     @Override public String id() { return "frost.flow.flatten-ssa"; }
@@ -81,6 +88,19 @@ public final class SsaFlowFlatteningPass implements MethodPass {
 
         SplittableRandom random = context.randomFor(id());
         Set<Integer> usedStates = new LinkedHashSet<>();
+        int xorKey = nonZero(random);
+        int addKey = nonZero(random);
+        List<Integer> realStates = new ArrayList<>(snapshots.size());
+        for (int ignored = 0; ignored < snapshots.size(); ignored++) {
+            realStates.add(uniqueState(random, usedStates));
+        }
+        List<Integer> aliasStates = new ArrayList<>(fakeStates);
+        for (int ignored = 0; ignored < fakeStates; ignored++) {
+            aliasStates.add(uniqueState(random, usedStates));
+        }
+        Value runtimeSelector = method.parameters().stream().map(parameter -> parameter.value())
+                .filter(SsaFlowSupport::isRealInt).findFirst().orElse(null);
+        int liveAliases = runtimeSelector == null ? 0 : Math.min(aliasStates.size(), snapshots.size());
         BasicBlock dispatcher = method.createBlock(SsaFlowSupport.uniqueBlockName(method, "flatten$dispatch"));
         PhiNode statePhi = dispatcher.addPhi(PrimitiveType.INT, "flatten$state");
         Map<PhiNode, PhiNode> payloads = new LinkedHashMap<>();
@@ -92,18 +112,41 @@ public final class SsaFlowFlatteningPass implements MethodPass {
         List<Transition> transitions = new ArrayList<>();
         for (int index = 0; index < snapshots.size(); index++) {
             EdgeSnapshot snapshot = snapshots.get(index);
-            int state = uniqueState(random, usedStates);
+            int state = realStates.get(index);
             BasicBlock transition = method.createBlock(SsaFlowSupport.uniqueBlockName(method,
                     "flatten$set$" + index));
-            IrInstruction stateValue = SsaFlowSupport.constant(method, state, PrimitiveType.INT);
+            int encodedState = encodeState(state, xorKey, addKey);
+            IrInstruction stateValue = SsaFlowSupport.constant(method, encodedState, PrimitiveType.INT);
             transition.append(stateValue);
+            Value selectedState = stateValue.result();
+            if (index < liveAliases) {
+                // Select between two dispatcher states that both reach the same target. The choice
+                // depends on a real method parameter, so the alias case is live without changing
+                // application semantics or adding a dead opaque branch.
+                int encodedAlias = encodeState(aliasStates.get(index), xorKey, addKey);
+                IrInstruction one = SsaFlowSupport.constant(method, 1, PrimitiveType.INT);
+                IrInstruction bit = SsaFlowSupport.instruction(method, CoreOps.AND,
+                        List.of(runtimeSelector, one.result()), PrimitiveType.INT, Map.of());
+                IrInstruction delta = SsaFlowSupport.constant(method, encodedState ^ encodedAlias,
+                        PrimitiveType.INT);
+                IrInstruction maskedDelta = SsaFlowSupport.instruction(method, CoreOps.MUL,
+                        List.of(bit.result(), delta.result()), PrimitiveType.INT, Map.of());
+                IrInstruction selected = SsaFlowSupport.instruction(method, CoreOps.XOR,
+                        List.of(stateValue.result(), maskedDelta.result()), PrimitiveType.INT, Map.of());
+                transition.append(one);
+                transition.append(bit);
+                transition.append(delta);
+                transition.append(maskedDelta);
+                transition.append(selected);
+                selectedState = selected.result();
+            }
             transition.append(method.createInstruction(CoreOps.BRANCH, List.of(), List.of()));
             ControlEdge sourceEdge = method.connect(snapshot.edge().source(), transition, snapshot.edge().kind(),
                     snapshot.edge().label(), null, snapshot.edge().priority());
             snapshot.edge().metadata().copyPersistentTo(sourceEdge.metadata());
             ControlEdge dispatchEdge = method.connect(transition, dispatcher, EdgeKind.NORMAL,
                     "dispatch", null, 0);
-            statePhi.putInput(dispatchEdge, stateValue.result());
+            statePhi.putInput(dispatchEdge, selectedState);
             for (PhiNode targetPhi : targetPhis) {
                 Value input = snapshot.phiInputs().getOrDefault(targetPhi, fillers.get(targetPhi.result().type()));
                 payloads.get(targetPhi).putInput(dispatchEdge, input);
@@ -112,31 +155,108 @@ public final class SsaFlowFlatteningPass implements MethodPass {
             BasicBlock proxy = method.createBlock(SsaFlowSupport.uniqueBlockName(method,
                     "flatten$case$" + index));
             proxy.append(method.createInstruction(CoreOps.BRANCH, List.of(), List.of()));
-            method.connect(dispatcher, proxy, EdgeKind.SWITCH_CASE, Integer.toString(state), null, 0);
             ControlEdge targetEdge = method.connect(proxy, snapshot.edge().target(), EdgeKind.NORMAL,
                     "flattened", null, snapshot.edge().priority());
             snapshot.edge().metadata().copyPersistentTo(targetEdge.metadata());
             snapshot.phiInputs().forEach((phi, ignored) -> phi.putInput(targetEdge, payloads.get(phi).result()));
-            transitions.add(new Transition(snapshot, dispatchEdge));
+            transitions.add(new Transition(snapshot, dispatchEdge, proxy));
         }
 
         BasicBlock invalid = method.createBlock(SsaFlowSupport.uniqueBlockName(method, "flatten$invalid"));
-        invalid.append(method.createInstruction(CoreOps.UNREACHABLE, List.of(), List.of()));
-        method.connect(dispatcher, invalid, EdgeKind.SWITCH_DEFAULT, "default", null, 0);
+        invalid.append(method.createInstruction(CoreOps.BRANCH, List.of(), List.of()));
+        method.connect(invalid, transitions.getFirst().proxy(), EdgeKind.NORMAL, "invalid-alias", null, 0);
+        List<BasicBlock> aliases = new ArrayList<>(fakeStates);
         for (int index = 0; index < fakeStates; index++) {
-            int state = uniqueState(random, usedStates);
             BasicBlock fake = method.createBlock(SsaFlowSupport.uniqueBlockName(method, "flatten$fake$" + index));
-            fake.append(method.createInstruction(CoreOps.UNREACHABLE, List.of(), List.of()));
-            method.connect(dispatcher, fake, EdgeKind.SWITCH_CASE, Integer.toString(state), null, 0);
+            fake.append(method.createInstruction(CoreOps.BRANCH, List.of(), List.of()));
+            method.connect(fake, transitions.get(index % transitions.size()).proxy(), EdgeKind.NORMAL,
+                    index < liveAliases ? "live-state-alias" : "state-alias", null, 0);
+            aliases.add(fake);
         }
-        dispatcher.append(method.createInstruction(new Operation(CoreOps.SWITCH),
-                List.of(statePhi.result()), List.of()));
+        IrInstruction add = SsaFlowSupport.constant(method, addKey, PrimitiveType.INT);
+        IrInstruction withoutAdd = SsaFlowSupport.instruction(method, CoreOps.SUB,
+                List.of(statePhi.result(), add.result()), PrimitiveType.INT, Map.of());
+        IrInstruction xor = SsaFlowSupport.constant(method, xorKey, PrimitiveType.INT);
+        IrInstruction decoded = SsaFlowSupport.instruction(method, CoreOps.XOR,
+                List.of(withoutAdd.result(), xor.result()), PrimitiveType.INT, Map.of());
+        dispatcher.append(add);
+        dispatcher.append(withoutAdd);
+        dispatcher.append(xor);
+        dispatcher.append(decoded);
+        int groups = realStates.size() + aliasStates.size() < 4 ? 1 : dispatcherGroups;
+        appendDispatchers(method, dispatcher, decoded.result(), invalid, transitions,
+                realStates, aliases, aliasStates, groups);
 
         snapshots.forEach(snapshot -> method.disconnect(snapshot.edge()));
         return new PassResult(true, PreservedAnalyses.none(), List.of(), Map.of(
                 "flattenedMethods", 1L,
                 "dispatcherEdges", (long) transitions.size(),
-                "fakeStates", (long) fakeStates));
+                "fakeStates", (long) fakeStates,
+                "liveFakeStates", (long) liveAliases,
+                "dispatcherGroups", (long) groups));
+    }
+
+    private void appendDispatchers(IrMethod method, BasicBlock dispatcher, Value decodedState,
+                                   BasicBlock invalid, List<Transition> transitions,
+                                   List<Integer> realStates, List<BasicBlock> aliases,
+                                   List<Integer> aliasStates, int groups) {
+        if (groups == 1) {
+            method.connect(dispatcher, invalid, EdgeKind.SWITCH_DEFAULT, "default", null, 0);
+            for (int index = 0; index < transitions.size(); index++) {
+                method.connect(dispatcher, transitions.get(index).proxy(), EdgeKind.SWITCH_CASE,
+                        Integer.toString(realStates.get(index)), null, 0);
+            }
+            for (int index = 0; index < aliases.size(); index++) {
+                method.connect(dispatcher, aliases.get(index), EdgeKind.SWITCH_CASE,
+                        Integer.toString(aliasStates.get(index)), null, 0);
+            }
+            dispatcher.append(method.createInstruction(new Operation(CoreOps.SWITCH),
+                    List.of(decodedState), List.of()));
+            return;
+        }
+
+        int maskValue = groups - 1;
+        IrInstruction mask = SsaFlowSupport.constant(method, maskValue, PrimitiveType.INT);
+        IrInstruction bucketSelector = SsaFlowSupport.instruction(method, CoreOps.AND,
+                List.of(decodedState, mask.result()), PrimitiveType.INT, Map.of());
+        dispatcher.append(mask);
+        dispatcher.append(bucketSelector);
+        List<BasicBlock> buckets = new ArrayList<>(groups);
+        for (int group = 0; group < groups; group++) {
+            BasicBlock bucket = method.createBlock(SsaFlowSupport.uniqueBlockName(method,
+                    "flatten$dispatch$" + group));
+            buckets.add(bucket);
+            method.connect(dispatcher, bucket, EdgeKind.SWITCH_CASE, Integer.toString(group), null, 0);
+        }
+        method.connect(dispatcher, invalid, EdgeKind.SWITCH_DEFAULT, "default", null, 0);
+        dispatcher.append(method.createInstruction(new Operation(CoreOps.SWITCH),
+                List.of(bucketSelector.result()), List.of()));
+
+        for (int index = 0; index < transitions.size(); index++) {
+            int state = realStates.get(index);
+            method.connect(buckets.get(state & maskValue), transitions.get(index).proxy(), EdgeKind.SWITCH_CASE,
+                    Integer.toString(state), null, 0);
+        }
+        for (int index = 0; index < aliases.size(); index++) {
+            int state = aliasStates.get(index);
+            method.connect(buckets.get(state & maskValue), aliases.get(index), EdgeKind.SWITCH_CASE,
+                    Integer.toString(state), null, 0);
+        }
+        for (BasicBlock bucket : buckets) {
+            boolean populated = bucket.outgoingEdges().stream()
+                    .anyMatch(edge -> edge.kind() == EdgeKind.SWITCH_CASE);
+            if (populated) {
+                method.connect(bucket, invalid, EdgeKind.SWITCH_DEFAULT, "default", null, 0);
+                bucket.append(method.createInstruction(new Operation(CoreOps.SWITCH),
+                        List.of(decodedState), List.of()));
+            } else {
+                // A random state partition can leave a bucket empty. Lower it as a normal invalid
+                // branch: HotSpot rejects the zero-pair LOOKUPSWITCH that a default-only IR switch
+                // would otherwise produce, even though ASM's analyzer accepts the structure.
+                method.connect(bucket, invalid, EdgeKind.NORMAL, "empty-dispatch-group", null, 0);
+                bucket.append(method.createInstruction(new Operation(CoreOps.BRANCH), List.of(), List.of()));
+            }
+        }
     }
 
     private boolean supportsFiller(IrType type) {
@@ -161,10 +281,20 @@ public final class SsaFlowFlatteningPass implements MethodPass {
         return value;
     }
 
+    private int encodeState(int state, int xorKey, int addKey) {
+        return (state ^ xorKey) + addKey;
+    }
+
+    private int nonZero(SplittableRandom random) {
+        int value;
+        do value = random.nextInt(); while (value == 0);
+        return value;
+    }
+
     private record EdgeSnapshot(ControlEdge edge, Map<PhiNode, Value> phiInputs) {
         private EdgeSnapshot {
             phiInputs = Collections.unmodifiableMap(new LinkedHashMap<>(phiInputs));
         }
     }
-    private record Transition(EdgeSnapshot original, ControlEdge dispatcherEdge) {}
+    private record Transition(EdgeSnapshot original, ControlEdge dispatcherEdge, BasicBlock proxy) {}
 }

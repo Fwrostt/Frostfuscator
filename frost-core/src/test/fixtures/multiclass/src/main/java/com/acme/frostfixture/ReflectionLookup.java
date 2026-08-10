@@ -7,7 +7,10 @@ public final class ReflectionLookup {
     public static String verifyNames() {
         try {
             Class<?> target = Class.forName("com.acme.frostfixture.ReflectionTarget");
-            return target.getDeclaredMethod("hiddenMethod").getName();
+            Object instance = target.getConstructor(String.class).newInstance("reflection");
+            var method = target.getDeclaredMethod("hiddenMethod");
+            method.setAccessible(true);
+            return (String) method.invoke(instance);
         } catch (ReflectiveOperationException exception) {
             throw new IllegalStateException("reflection fixture failed", exception);
         }

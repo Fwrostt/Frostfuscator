@@ -30,6 +30,7 @@ public class FlowRangeTransformer extends Transformer {
     public void transform(ClassPool pool, MappingCollector mappings, TransformerConfig config) {
         int probability = clamp(getIntOption(config, "probability", 35), 0, 100);
         boolean includeSynthetic = getBooleanOption(config, "include-synthetic", false);
+        IrMethodPassAdapter adapter = new IrMethodPassAdapter();
 
         pool.forEachClass(classNode -> {
             if (!shouldProcess(classNode.name, config, pool.getGlobalExclusions(), pool.getGlobalInclusions())
@@ -44,7 +45,7 @@ public class FlowRangeTransformer extends Transformer {
                 if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) continue;
                 if (!includeSynthetic && (method.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
                 if (RANDOM.nextInt(100) < probability) {
-                    var result = new IrMethodPassAdapter().run(classNode.name, method,
+                    var result = adapter.run(classNode.name, method,
                             new FlowRangePass(), RANDOM.nextLong());
                     if (result.changed()) {
                         IrMethodPassAdapter.publishBody(method, result.output().orElseThrow());

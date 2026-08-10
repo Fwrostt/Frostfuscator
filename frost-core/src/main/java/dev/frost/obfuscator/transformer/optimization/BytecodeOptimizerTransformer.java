@@ -32,6 +32,15 @@ public class BytecodeOptimizerTransformer extends Transformer {
     }
 
     @Override
+    public int orderWeight() {
+        // Optimize application bytecode before string splitting, salting, anti-decompiler traps,
+        // and the rest of the protection stack. Running this pass afterwards both weakens those
+        // transforms and forces Frost-IR to optimize stack-carrying generated scaffolding whose
+        // observable behavior must remain opaque to an optimizer.
+        return -1_000;
+    }
+
+    @Override
     public void transform(Context context) {
         LongAdder optimizedMethods = new LongAdder();
         LongAdder skippedMethods = new LongAdder();

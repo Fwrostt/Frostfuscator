@@ -1,5 +1,7 @@
 package dev.frost.obfuscator.transformer.flow;
 
+import dev.frost.obfuscator.config.ObfuscationConfig;
+import dev.frost.obfuscator.config.TransformerProfiles;
 import dev.frost.obfuscator.engine.ClassPool;
 import dev.frost.obfuscator.remapper.MappingCollector;
 import dev.frost.obfuscator.transformer.TransformerConfig;
@@ -16,9 +18,11 @@ import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
+import org.objectweb.asm.tree.LocalVariableNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.lang.reflect.Method;
@@ -27,10 +31,19 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FlowObfuscationTransformerTest {
     private static final String OWNER = "fixture/FlowSubject";
+
+    @Test
+    void nestedDispatchersNeverCreateAnEmptySecondLevelSwitch() {
+        assertEquals(1, FlowObfuscationTransformer.nestedDispatcherGroupCount(1, false));
+        assertEquals(1, FlowObfuscationTransformer.nestedDispatcherGroupCount(1, true));
+        assertEquals(2, FlowObfuscationTransformer.nestedDispatcherGroupCount(2, true));
+        assertEquals(3, FlowObfuscationTransformer.nestedDispatcherGroupCount(13, false));
+    }
 
     @Test
     void rollbackPreservesMethodIdentityWhenSafetyAnalysisRejectsARewrite() {
@@ -71,7 +84,7 @@ class FlowObfuscationTransformerTest {
     }
 
     @Test
-    void flattensBranchesIntoDispatcherAndUsesLivePredicateState() throws Exception {
+    void flattensBranchesIntoACompleteDispatcherWithoutRepeatedRuntimeProbes() throws Exception {
         ClassPool pool = new ClassPool();
         ClassNode subject = subject();
         pool.addClass(subject.name, subject);
@@ -114,12 +127,18 @@ class FlowObfuscationTransformerTest {
                 .orElseThrow();
         assertTrue(contains(transformed, LookupSwitchInsnNode.class),
                 "Flattening should introduce a randomized lookup-switch dispatcher");
-        assertTrue(calls(transformed, "java/lang/Thread", "getId"),
-                "Predicates should consume live multithreading state");
-        assertTrue(calls(transformed, "java/lang/Runtime", "availableProcessors"),
-                "Predicates should consume native environment state");
-        assertTrue(calls(transformed, "java/lang/System", "nanoTime"),
-                "Predicates should consume changing runtime state");
+        assertFalse(calls(transformed, "java/lang/Thread", "getId")
+                        || calls(transformed, "java/lang/Runtime", "availableProcessors")
+                        || calls(transformed, "java/lang/System", "nanoTime"),
+                "A flattened method must not stack repeated runtime predicate probes on its dispatcher");
+        assertTrue(subject.fields.stream().anyMatch(field -> field.desc.equals("I")
+                        && (field.access & Opcodes.ACC_VOLATILE) != 0),
+                "The production backend should restore per-class volatile predicate state");
+        assertTrue(subject.fields.stream().anyMatch(field -> field.desc.equals("[I")),
+                "The production backend should restore keyed lookup-table predicates");
+        assertTrue(subject.methods.stream().anyMatch(method -> method.desc.equals("(II)I")
+                        && (method.access & Opcodes.ACC_SYNTHETIC) != 0),
+                "The production backend should restore interprocedural predicate helpers");
 
         Class<?> loaded = load(subject);
         Method compute = loaded.getMethod("compute", int.class);
@@ -134,6 +153,266 @@ class FlowObfuscationTransformerTest {
         Method loopSwitch = loaded.getMethod("loopSwitch", int.class);
         for (int value = 0; value <= 100; value++) {
             assertEquals(expectedLoopSwitch(value), loopSwitch.invoke(null, value), "loop=" + value);
+        }
+    }
+
+    @Test
+    void fullySsaBackendRemainsExplicitlySelectable() throws Exception {
+        ClassPool pool = new ClassPool();
+        ClassNode subject = subject();
+        pool.addClass(subject.name, subject);
+        TransformerConfig config = deterministicConfig();
+        config.getOptions().put("backend", "ssa");
+        config.getOptions().put("exception-guards", false);
+        config.getOptions().put("stack-noise", false);
+        config.getOptions().put("predicate-camouflage-rate", 0);
+
+        new FlowObfuscationTransformer().transform(pool, new MappingCollector(), config);
+
+        assertTrue(subject.fields.isEmpty(),
+                "The experimental SSA backend must not silently inject hybrid class state");
+        Class<?> loaded = load(subject);
+        Method compute = loaded.getMethod("compute", int.class);
+        Object instance = loaded.getConstructor().newInstance();
+        for (int value = -20; value <= 20; value++) {
+            int expected = value < 0 ? -value : value % 2 == 0 ? value + 2 : value * 3;
+            assertEquals(expected, compute.invoke(instance, value), "ssa value=" + value);
+        }
+    }
+
+    @Test
+    void hybridUsesTypedIrOnlyToNormalizeAStackCarryingJoinBeforeFlattening() throws Exception {
+        ClassPool pool = new ClassPool();
+        ClassNode subject = subject();
+        subject.methods.add(stackJoinMethod());
+        pool.addClass(subject.name, subject);
+        TransformerConfig config = new TransformerConfig();
+        config.setOptions(new LinkedHashMap<>(Map.ofEntries(
+                Map.entry("backend", "hybrid"),
+                Map.entry("mode", "heavy"),
+                Map.entry("flatten", true),
+                Map.entry("hybrid-ir-stack-normalization", true),
+                Map.entry("flatten-probability", 100),
+                Map.entry("flatten-min-blocks", 3),
+                Map.entry("flatten-max-blocks", 64),
+                Map.entry("flatten-min-complexity", 1),
+                Map.entry("flatten-cost-budget", 512),
+                Map.entry("dispatcher-styles", "lookup"),
+                Map.entry("partial-flattening-rate", 0),
+                Map.entry("flatten-hot-loops", true),
+                Map.entry("fake-dispatcher-states", 0),
+                Map.entry("exception-guards", false),
+                Map.entry("stack-noise", false),
+                Map.entry("scattered-predicates", false),
+                Map.entry("conditional-switch-rate", 0),
+                Map.entry("predicate-rate", 0),
+                Map.entry("max-predicates-per-method", 0),
+                Map.entry("interprocedural-seed-threading", false),
+                Map.entry("volatile-predicate-state", false),
+                Map.entry("min-method-instructions", 1),
+                Map.entry("max-method-instructions", 5000),
+                Map.entry("max-output-method-instructions", 12000),
+                Map.entry("seed", 0x51acca11L)
+        )));
+
+        new FlowObfuscationTransformer().transform(pool, new MappingCollector(), config);
+
+        MethodNode transformed = subject.methods.stream()
+                .filter(method -> method.name.equals("stackJoin"))
+                .findFirst().orElseThrow();
+        assertTrue(contains(transformed, LookupSwitchInsnNode.class),
+                "Typed stack phis should be lowered to locals before the Hybrid dispatcher is emitted");
+        Class<?> loaded = load(subject);
+        Method reflected = loaded.getMethod("stackJoin", int.class, int.class);
+        for (int left = -20; left <= 20; left++) {
+            for (int right = -5; right <= 5; right++) {
+                int expected = left < right ? left * 3 + right : left - right * 5;
+                assertEquals(expected, reflected.invoke(null, left, right),
+                        "left=" + left + ", right=" + right);
+            }
+        }
+    }
+
+    @Test
+    void interproceduralPredicatesUseAReversibleKeyedHashInsteadOfAZeroHelper() throws Exception {
+        ClassPool pool = new ClassPool();
+        ClassNode subject = subject();
+        pool.addClass(subject.name, subject);
+        TransformerConfig config = new TransformerConfig();
+        config.setOptions(new LinkedHashMap<>(Map.ofEntries(
+                Map.entry("backend", "hybrid"),
+                Map.entry("mode", "heavy"),
+                Map.entry("flatten", false),
+                Map.entry("exception-guards", false),
+                Map.entry("stack-noise", false),
+                Map.entry("scattered-predicates", true),
+                Map.entry("conditional-switch-rate", 0),
+                Map.entry("predicate-rate", 100),
+                Map.entry("max-predicates-per-method", 4),
+                Map.entry("predicate-families", "interprocedural"),
+                Map.entry("predicate-cost-budget", 128),
+                Map.entry("predicate-camouflage-rate", 0),
+                Map.entry("volatile-predicate-state", false),
+                Map.entry("min-method-instructions", 1),
+                Map.entry("max-method-instructions", 5000),
+                Map.entry("max-output-method-instructions", 12000),
+                Map.entry("seed", 0x1cedc0deL)
+        )));
+
+        new FlowObfuscationTransformer().transform(pool, new MappingCollector(), config);
+
+        MethodNode helper = subject.methods.stream()
+                .filter(method -> method.desc.equals("(II)I")
+                        && (method.access & Opcodes.ACC_SYNTHETIC) != 0)
+                .findFirst()
+                .orElseThrow();
+        MethodNode compute = subject.methods.stream()
+                .filter(method -> method.name.equals("compute"))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(calls(helper, "java/lang/Integer", "rotateLeft"));
+        assertTrue(hasOpcode(helper, Opcodes.IMUL));
+        assertTrue(calls(compute, subject.name, helper.name));
+        assertTrue(calls(compute, "java/lang/Integer", "rotateRight"));
+
+        Class<?> loaded = load(subject);
+        Method reflected = loaded.getMethod("compute", int.class);
+        Object instance = loaded.getConstructor().newInstance();
+        for (int value = -50; value <= 50; value++) {
+            int expected = value < 0 ? -value : value % 2 == 0 ? value + 2 : value * 3;
+            assertEquals(expected, reflected.invoke(instance, value));
+        }
+    }
+
+    @Test
+    void compactLiteBackendAddsNoClassStateOrHelperBloat() throws Exception {
+        ClassPool pool = new ClassPool();
+        ClassNode subject = subject();
+        int originalMethods = subject.methods.size();
+        int baselineBytes = write(subject).length;
+        pool.addClass(subject.name, subject);
+        TransformerConfig config = new TransformerConfig();
+        config.setOptions(new LinkedHashMap<>(Map.ofEntries(
+                Map.entry("backend", "hybrid"),
+                Map.entry("mode", "lite"),
+                Map.entry("flatten", false),
+                Map.entry("exception-guards", false),
+                Map.entry("stack-noise", false),
+                Map.entry("scattered-predicates", true),
+                Map.entry("conditional-switch-rate", 100),
+                Map.entry("max-conditional-switches-per-method", 2),
+                Map.entry("predicate-rate", 100),
+                Map.entry("max-predicates-per-method", 2),
+                Map.entry("predicate-families", "argument-derived,modular,reversible"),
+                Map.entry("predicate-sources", "thread"),
+                Map.entry("predicate-cost-budget", 12),
+                Map.entry("predicate-camouflage-rate", 0),
+                Map.entry("volatile-predicate-state", false),
+                Map.entry("min-method-instructions", 1),
+                Map.entry("max-method-instructions", 5000),
+                Map.entry("seed", 31337)
+        )));
+
+        new FlowObfuscationTransformer().transform(pool, new MappingCollector(), config);
+
+        assertTrue(subject.fields.isEmpty());
+        assertEquals(originalMethods, subject.methods.size(),
+                "Compact flow must not add a helper or empty class initializer");
+        MethodNode compactCompute = subject.methods.stream()
+                .filter(method -> method.name.equals("compute"))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(contains(compactCompute, TableSwitchInsnNode.class),
+                "Compact flow should retain a capped structural condition rewrite");
+        int protectedBytes = write(subject).length;
+        assertTrue(protectedBytes <= baselineBytes + 1024,
+                () -> "Compact flow exceeded its 1 KiB per-class growth budget: "
+                        + baselineBytes + " -> " + protectedBytes);
+        Class<?> loaded = load(subject);
+        Method compute = loaded.getMethod("compute", int.class);
+        Object instance = loaded.getConstructor().newInstance();
+        for (int value = -40; value <= 40; value++) {
+            int expected = value < 0 ? -value : value % 2 == 0 ? value + 2 : value * 3;
+            assertEquals(expected, compute.invoke(instance, value));
+        }
+        Method loopSwitch = loaded.getMethod("loopSwitch", int.class);
+        for (int value = 0; value <= 40; value++) {
+            assertEquals(expectedLoopSwitch(value), loopSwitch.invoke(null, value));
+        }
+    }
+
+    @Test
+    void basicProfileSpendsOneCompactDispatcherOnANonLoopMethod() throws Exception {
+        ClassPool pool = new ClassPool();
+        ClassNode subject = subject();
+        int originalMethods = subject.methods.size();
+        int baselineBytes = write(subject).length;
+        pool.addClass(subject.name, subject);
+        ObfuscationConfig profile = new ObfuscationConfig();
+        TransformerProfiles.apply(profile, "basic");
+        TransformerConfig flow = profile.getTransformerConfig("flow-obfuscation");
+        flow.getOptions().put("seed", 0xC01DF10L);
+
+        ClassNode legacyCodecSubject = subject();
+        ClassPool legacyCodecPool = new ClassPool();
+        legacyCodecPool.addClass(legacyCodecSubject.name, legacyCodecSubject);
+        ObfuscationConfig legacyProfile = new ObfuscationConfig();
+        TransformerProfiles.apply(legacyProfile, "basic");
+        TransformerConfig legacyFlow = legacyProfile.getTransformerConfig("flow-obfuscation");
+        legacyFlow.getOptions().put("seed", 0xC01DF10L);
+        legacyFlow.getOptions().put("compact-state-codec", false);
+        legacyFlow.getOptions().put("compact-live-state-alias", false);
+        new FlowObfuscationTransformer().transform(legacyCodecPool, new MappingCollector(), legacyFlow);
+        int legacyCodecBytes = write(legacyCodecSubject).length;
+
+        new FlowObfuscationTransformer().transform(pool, new MappingCollector(), flow);
+
+        assertTrue(subject.fields.isEmpty(), "Basic compact flattening must not add class state");
+        assertEquals(originalMethods, subject.methods.size(),
+                "Basic compact flattening must not add helpers or a class initializer");
+        long dispatcherFailureBlocks = subject.methods.stream()
+                .flatMap(method -> method.instructions == null
+                        ? java.util.stream.Stream.<AbstractInsnNode>empty()
+                        : java.util.Arrays.stream(method.instructions.toArray()))
+                .filter(TypeInsnNode.class::isInstance)
+                .map(TypeInsnNode.class::cast)
+                .filter(instruction -> instruction.getOpcode() == Opcodes.NEW
+                        && instruction.desc.equals("java/lang/IllegalStateException"))
+                .count();
+        assertEquals(1, dispatcherFailureBlocks,
+                "Exactly one successful compact dispatcher may consume the class budget");
+        MethodNode computeNode = subject.methods.stream()
+                .filter(method -> method.name.equals("compute"))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(contains(computeNode, LookupSwitchInsnNode.class),
+                "The non-loop branch method should win the compact dispatcher budget");
+        LookupSwitchInsnNode dispatcher = java.util.Arrays.stream(computeNode.instructions.toArray())
+                .filter(LookupSwitchInsnNode.class::isInstance)
+                .map(LookupSwitchInsnNode.class::cast)
+                .findFirst().orElseThrow();
+        assertTrue(dispatcher.labels.stream().distinct().count() < dispatcher.labels.size(),
+                "A live alias key should route to an existing real dispatcher case");
+        assertTrue(hasOpcode(computeNode, Opcodes.IAND),
+                "The initial alias choice should consume a live integer argument bit");
+        int protectedBytes = write(subject).length;
+        assertTrue(protectedBytes <= legacyCodecBytes,
+                () -> "The live compact codec must not exceed the former per-transition codec: "
+                        + legacyCodecBytes + " -> " + protectedBytes);
+        assertTrue(protectedBytes <= baselineBytes + 2048,
+                () -> "Basic compact dispatcher exceeded its 2 KiB class budget: "
+                        + baselineBytes + " -> " + protectedBytes);
+
+        Class<?> loaded = load(subject);
+        Object instance = loaded.getConstructor().newInstance();
+        Method compute = loaded.getMethod("compute", int.class);
+        for (int value = -80; value <= 80; value++) {
+            int expected = value < 0 ? -value : value % 2 == 0 ? value + 2 : value * 3;
+            assertEquals(expected, compute.invoke(instance, value));
+        }
+        Method loopSwitch = loaded.getMethod("loopSwitch", int.class);
+        for (int value = 0; value <= 80; value++) {
+            assertEquals(expectedLoopSwitch(value), loopSwitch.invoke(null, value));
         }
     }
 
@@ -383,6 +662,41 @@ class FlowObfuscationTransformerTest {
         return method;
     }
 
+    private MethodNode stackJoinMethod() {
+        MethodNode method = new MethodNode(
+                Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "stackJoin",
+                "(II)I",
+                null,
+                null
+        );
+        LabelNode greaterOrEqual = new LabelNode(new Label());
+        LabelNode join = new LabelNode(new Label());
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+        method.instructions.add(new JumpInsnNode(Opcodes.IF_ICMPGE, greaterOrEqual));
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        method.instructions.add(new InsnNode(Opcodes.ICONST_3));
+        method.instructions.add(new InsnNode(Opcodes.IMUL));
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+        method.instructions.add(new InsnNode(Opcodes.IADD));
+        method.instructions.add(new JumpInsnNode(Opcodes.GOTO, join));
+        method.instructions.add(greaterOrEqual);
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        method.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+        method.instructions.add(new InsnNode(Opcodes.ICONST_5));
+        method.instructions.add(new InsnNode(Opcodes.IMUL));
+        method.instructions.add(new InsnNode(Opcodes.ISUB));
+        method.instructions.add(join);
+        method.instructions.add(new InsnNode(Opcodes.IRETURN));
+        method.localVariables = new java.util.ArrayList<>();
+        method.localVariables.add(new LocalVariableNode(
+                "left", "I", null, greaterOrEqual, join, 0));
+        method.maxLocals = 2;
+        method.maxStack = 3;
+        return method;
+    }
+
     private int expectedLoopSwitch(int limit) {
         int result = 0;
         for (int index = 0; index < limit; index++) {
@@ -443,6 +757,13 @@ class FlowObfuscationTransformerTest {
                     && call.name.equals(name)) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    private boolean hasOpcode(MethodNode method, int opcode) {
+        for (AbstractInsnNode instruction : method.instructions) {
+            if (instruction.getOpcode() == opcode) return true;
         }
         return false;
     }

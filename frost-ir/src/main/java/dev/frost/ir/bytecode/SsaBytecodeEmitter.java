@@ -230,6 +230,21 @@ final class SsaBytecodeEmitter {
                     .distinct()
                     .toList();
             addClique(graph, outgoingPhiDestinations);
+            // Edge copies are emitted immediately before the terminator, while the branch/switch
+            // operands are loaded immediately after those copies. A phi destination therefore
+            // cannot reuse a terminator-operand local: doing so overwrites the live condition or
+            // selector before it is read. This is especially visible when a stack-carrying edge
+            // passes one value through an opaque guard controlled by another value.
+            if (!block.instructions().isEmpty()) {
+                IrInstruction terminator = block.instructions().getLast();
+                if (terminator.isTerminator()) {
+                    for (Value destination : outgoingPhiDestinations) {
+                        for (Value operand : terminator.operands()) {
+                            addInterference(graph, destination, operand);
+                        }
+                    }
+                }
+            }
             List<Value> phis = block.phis().stream().map(PhiNode::result).toList();
             addClique(graph, phis);
             for (Value phi : phis) {
@@ -342,7 +357,12 @@ final class SsaBytecodeEmitter {
         for (LocalVariableRange local : originalLocalVariables) {
             LabelNode start = anchorAtOrAfter(local.start, methodEnd);
             LabelNode end = anchorAtOrAfter(local.end, methodEnd);
-            if (start != end) output.localVariables.add(new LocalVariableNode(
+            // A layout pass may emit the source range's end block before its start block. The
+            // class-file LocalVariableTable encodes only forward bytecode intervals; writing the
+            // reversed pair wraps the unsigned length and causes a ClassFormatError. Debug ranges
+            // cannot faithfully represent a discontiguous shuffled lifetime, so omit only that
+            // range while preserving every range that still has a valid forward interval.
+            if (validEmittedRange(start, end)) output.localVariables.add(new LocalVariableNode(
                     local.name, local.descriptor, local.signature, start, end, local.index));
         }
         if (output.localVariables.isEmpty()) output.localVariables = null;
@@ -378,7 +398,7 @@ final class SsaBytecodeEmitter {
             for (LocalRange range : original.ranges) {
                 LabelNode start = anchorAtOrAfter(range.start, methodEnd);
                 LabelNode end = anchorAtOrAfter(range.end, methodEnd);
-                if (start == end) continue;
+                if (!validEmittedRange(start, end)) continue;
                 starts.add(start); ends.add(end); slots.add(range.index);
             }
             if (starts.isEmpty()) continue;
@@ -430,6 +450,16 @@ final class SsaBytecodeEmitter {
     private LabelNode anchorAtOrAfter(int sourceIndex, LabelNode methodEnd) {
         Map.Entry<Integer, LabelNode> entry = sourceAnchors.ceilingEntry(sourceIndex);
         return entry == null ? methodEnd : entry.getValue();
+    }
+
+    private boolean validEmittedRange(LabelNode start, LabelNode end) {
+        if (start == end) return false;
+        boolean sawStart = false;
+        for (AbstractInsnNode instruction : output.instructions) {
+            if (instruction == start) sawStart = true;
+            if (instruction == end) return sawStart;
+        }
+        return false;
     }
 
     private void emitHandlerEntry(BasicBlock block) {
